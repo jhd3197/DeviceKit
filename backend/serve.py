@@ -12,7 +12,7 @@ machine that keeps DeviceKit running, e.g. a scheduled task started at login wit
   key by default and can run ``adb shell`` on every connected phone. Set ``API_KEY`` before
   opening it to the network.
 - Output goes to ``backend/output/logs/devicekit-service.log``; the previous run's log is kept
-  as ``.log.1``.
+  as ``devicekit-service.prev.log``.
 - It exits at once if something already answers on the port (a dev server, another copy), so two
   schedulers never drive the same phones.
 """
@@ -23,13 +23,14 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "output", "logs")
 LOG_PATH = os.path.join(LOG_DIR, "devicekit-service.log")
+PREV_LOG_PATH = os.path.join(LOG_DIR, "devicekit-service.prev.log")
 
 
 def _redirect_output(rotate):
     os.makedirs(LOG_DIR, exist_ok=True)
     if rotate and os.path.exists(LOG_PATH):
         try:
-            os.replace(LOG_PATH, LOG_PATH + ".1")
+            os.replace(LOG_PATH, PREV_LOG_PATH)
         except OSError:
             pass  # still open in another process: keep appending
     out = open(LOG_PATH, "a", buffering=1, encoding="utf-8", errors="replace")
