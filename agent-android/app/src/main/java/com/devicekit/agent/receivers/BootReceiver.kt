@@ -20,7 +20,13 @@ class BootReceiver : BroadcastReceiver() {
         // Faro agent (both editions)
         if (FaroAgentController.isEnabled(context)) {
             Log.i("BootReceiver", "Device booted, starting FaroAgentService")
-            context.startForegroundService(Intent(context, FaroAgentService::class.java))
+            try {
+                context.startForegroundService(Intent(context, FaroAgentService::class.java))
+            } catch (e: IllegalStateException) {
+                Log.w("BootReceiver", "Automatic restart restricted; open Faro Agent to reconnect", e)
+            } catch (e: SecurityException) {
+                Log.w("BootReceiver", "Automatic restart denied; open Faro Agent to reconnect", e)
+            }
         }
 
         // DeviceKit fleet agent — full edition only (the service isn't even

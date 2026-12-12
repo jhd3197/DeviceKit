@@ -59,12 +59,17 @@ android {
         jvmTarget = "1.8"
     }
 
+    testOptions.unitTests.isIncludeAndroidResources = true
+
     buildFeatures {
         buildConfig = true
     }
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.13")
+
     // Embedded Faro agent daemon (Rust via JNI) + Kotlin controller
     implementation(project(":faro-protocol"))
 

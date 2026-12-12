@@ -33,7 +33,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Faro browses and transfers this device's files, which requires all-files access."
+                android:text="Allow storage access to browse and transfer shared files. Other apps&#39; private data stays protected."
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp"
                 android:layout_marginTop="4dp" />
@@ -82,6 +82,7 @@
 
                 <androidx.appcompat.widget.SwitchCompat
                     android:id="@+id/faroEnableToggle"
+                    android:contentDescription="Enable Faro Agent"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content" />
             </LinearLayout>
@@ -304,6 +305,7 @@
 
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/faroAllowWriteToggle"
+                android:contentDescription="Allow writing files"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />
         </LinearLayout>
@@ -340,6 +342,7 @@
 
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/faroAllowExecToggle"
+                android:contentDescription="Allow running commands"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />
         </LinearLayout>

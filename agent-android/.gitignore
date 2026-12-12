@@ -10,3 +10,6 @@
 local.properties
 /app/build
 /app/release
+
+# Required source artwork for the TV launcher (overrides root *.png).
+!/app/src/faro/res/drawable-xhdpi/faro_tv_banner.png

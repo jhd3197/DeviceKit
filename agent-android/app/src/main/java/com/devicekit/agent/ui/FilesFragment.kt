@@ -134,7 +134,7 @@ class FilesFragment : Fragment() {
     }
 
     private fun checkAndShow() {
-        if (!com.devicekit.agent.StoragePermission.isGranted()) {
+        if (!com.devicekit.agent.StoragePermission.isGranted(requireContext())) {
             showPermissionPrompt()
         } else if (currentPath == null) {
             showStoragePicker()
@@ -153,8 +153,14 @@ class FilesFragment : Fragment() {
         loadingBar.visibility = View.GONE
     }
 
+    @Deprecated("Fragment permission callback")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == com.devicekit.agent.StoragePermission.REQUEST_CODE && view != null) checkAndShow()
+    }
+
     private fun requestStoragePermission() {
-        com.devicekit.agent.StoragePermission.request(requireContext())
+        com.devicekit.agent.StoragePermission.request(this)
     }
 
     private fun showStoragePicker() {

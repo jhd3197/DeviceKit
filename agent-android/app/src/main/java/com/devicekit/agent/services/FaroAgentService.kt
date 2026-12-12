@@ -11,6 +11,7 @@ import com.devicekit.agent.DeviceKitApp
 import com.devicekit.agent.LogBuffer
 import com.devicekit.agent.MainActivity
 import com.devicekit.agent.R
+import com.devicekit.agent.StoragePermission
 import com.faro.protocol.FaroAgentController
 
 /**
@@ -35,6 +36,11 @@ class FaroAgentService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, buildNotification("Starting..."))
         try {
+            if (!StoragePermission.isGranted(this)) {
+                LogBuffer.log(TAG, "Storage permission required; open Faro Agent to grant access", LogBuffer.Level.ERROR)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             val status = FaroAgentController.start(this)
             if (status.error != null) {
                 Log.e(TAG, "Faro agent failed to start: ${status.error}")
@@ -58,7 +64,7 @@ class FaroAgentService : Service() {
     override fun onDestroy() {
         isRunning = false
         try {
-            FaroAgentController.stop(applicationContext)
+            FaroAgentController.stop(applicationContext, disable = false)
         } catch (e: Throwable) {
             Log.w(TAG, "Faro agent stop failed", e)
         }

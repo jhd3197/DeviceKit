@@ -2,6 +2,7 @@ package com.devicekit.agent.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -14,15 +15,13 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.widget.SwitchCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
 import com.devicekit.agent.R
 import com.devicekit.agent.StoragePermission
 import com.devicekit.agent.services.FaroAgentService
 import com.faro.protocol.FaroAgentController
 import com.faro.protocol.FaroStatus
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -54,7 +53,9 @@ class FaroFragment : Fragment() {
     private lateinit var allowWriteToggle: SwitchCompat
     private lateinit var storagePrompt: LinearLayout
 
-    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val scope get() = viewLifecycleOwner.lifecycleScope
+    private var refreshJob: kotlinx.coroutines.Job? = null
+    private val isTelevision get() = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
     private var suppressToggles = false
     private var lastPeersKey: String? = null
 
@@ -82,6 +83,8 @@ class FaroFragment : Fragment() {
         allowWriteToggle = view.findViewById(R.id.faroAllowWriteToggle)
         storagePrompt = view.findViewById(R.id.faroStoragePrompt)
 
+        lastPeersKey = null
+        if (isTelevision) configureTvControls(view)
         deviceNameInput.setText(FaroAgentController.deviceName(requireContext()))
         deviceNameInput.setOnFocusChangeListener { _, hasFocus ->
             if (!hasFocus) saveDeviceName()
@@ -90,14 +93,15 @@ class FaroFragment : Fragment() {
         enableToggle.setOnCheckedChangeListener { _, isChecked ->
             if (suppressToggles) return@setOnCheckedChangeListener
             if (isChecked) {
-                if (!StoragePermission.isGranted()) {
+                if (!StoragePermission.isGranted(requireContext())) {
                     enableToggle.isChecked = false
-                    Toast.makeText(requireContext(), "Grant all-files access first", Toast.LENGTH_LONG).show()
-                    StoragePermission.request(requireContext())
+                    Toast.makeText(requireContext(), "Grant storage access first", Toast.LENGTH_LONG).show()
+                    StoragePermission.request(this)
                     return@setOnCheckedChangeListener
                 }
                 requireContext().startForegroundService(serviceIntent())
             } else {
+                FaroAgentController.setEnabledPreference(requireContext(), false)
                 requireContext().stopService(serviceIntent())
             }
         }
@@ -113,14 +117,15 @@ class FaroFragment : Fragment() {
         allowWriteToggle.setOnCheckedChangeListener { _, _ -> pushPolicy() }
 
         view.findViewById<Button>(R.id.faroGrantStorageButton).setOnClickListener {
-            StoragePermission.request(requireContext())
+            StoragePermission.request(this)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        storagePrompt.visibility = if (StoragePermission.isGranted()) View.GONE else View.VISIBLE
-        scope.launch {
+        refreshStoragePrompt()
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
             while (isActive) {
                 refresh()
                 delay(1_500)
@@ -130,12 +135,45 @@ class FaroFragment : Fragment() {
 
     override fun onPause() {
         super.onPause()
-        scope.coroutineContext.cancelChildren()
+        refreshJob?.cancel()
+        refreshJob = null
     }
 
-    override fun onDestroyView() {
-        super.onDestroyView()
-        scope.cancel()
+    @Deprecated("Fragment permission callback")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == StoragePermission.REQUEST_CODE && view != null) refreshStoragePrompt()
+    }
+
+    private fun refreshStoragePrompt() {
+        val granted = StoragePermission.isGranted(requireContext())
+        val hadFocus = storagePrompt.hasFocus()
+        storagePrompt.visibility = if (granted) View.GONE else View.VISIBLE
+        if (isTelevision && (hadFocus || view?.findFocus() == null)) {
+            if (granted) enableToggle.requestFocus()
+            else view?.findViewById<View>(R.id.faroGrantStorageButton)?.requestFocus()
+        }
+    }
+
+    /** Native controls retain their key handling; add a clear remote-focus outline. */
+    private fun configureTvControls(root: View) {
+        if (root is TextView) {
+            root.textSize = maxOf(root.textSize / resources.displayMetrics.scaledDensity, 18f)
+            if (root !is EditText && root !is Button && root !is SwitchCompat) {
+                root.setTextIsSelectable(false)
+            }
+        }
+        if (root is Button || root is SwitchCompat || root is EditText) {
+            root.isFocusable = true
+            root.minimumHeight = (52 * resources.displayMetrics.density).toInt()
+            root.layoutParams?.let {
+                if (it.height in 1 until root.minimumHeight) it.height = root.minimumHeight
+            }
+            root.foreground = requireContext().getDrawable(R.drawable.faro_tv_focus)
+        }
+        if (root is ViewGroup) {
+            for (index in 0 until root.childCount) configureTvControls(root.getChildAt(index))
+        }
     }
 
     private fun serviceIntent() = Intent(requireContext(), FaroAgentService::class.java)
@@ -154,8 +192,9 @@ class FaroFragment : Fragment() {
 
     /** Run a controller call off the main thread, then re-render. */
     private fun runAgentCall(what: String, call: (Context) -> FaroStatus) {
-        val appContext = requireContext().applicationContext
-        scope.launch {
+        val owner = viewLifecycleOwnerLiveData.value ?: return
+        val appContext = context?.applicationContext ?: return
+        owner.lifecycleScope.launch {
             val status = withContext(Dispatchers.IO) { call(appContext) }
             if (!isAdded) return@launch
             status.error?.let {
@@ -197,6 +236,8 @@ class FaroFragment : Fragment() {
 
         // Pairing window
         val pairing = status.pairing
+        val focusPair = pairButton.hasFocus()
+        val focusClose = cancelPairingButton.hasFocus()
         if (pairing != null) {
             pairingCard.visibility = View.VISIBLE
             pairButton.visibility = View.GONE
@@ -204,16 +245,21 @@ class FaroFragment : Fragment() {
             val m = pairing.remainingSecs / 60
             val s = pairing.remainingSecs % 60
             pairingCountdown.text = String.format("Expires in %d:%02d", m, s)
+            if (isTelevision && focusPair) cancelPairingButton.requestFocus()
         } else {
             pairingCard.visibility = View.GONE
             pairButton.visibility = View.VISIBLE
             pairButton.isEnabled = active
+            if (isTelevision && focusClose) {
+                if (active) pairButton.requestFocus() else enableToggle.requestFocus()
+            }
         }
 
         // Paired controllers (rebuild only when the set changes)
         val peersKey = status.peers.joinToString("|") { it.publicKey }
         if (peersKey != lastPeersKey) {
             lastPeersKey = peersKey
+            val peersHadFocus = peersContainer.hasFocus()
             peersContainer.removeAllViews()
             noPeersText.visibility = if (status.peers.isEmpty()) View.VISIBLE else View.GONE
             for (peer in status.peers) {
@@ -224,8 +270,10 @@ class FaroFragment : Fragment() {
                     lastPeersKey = null
                     runAgentCall("revoke") { FaroAgentController.revokePeer(it, peer.publicKey) }
                 }
+                if (isTelevision) configureTvControls(row)
                 peersContainer.addView(row)
             }
+            if (isTelevision && peersHadFocus) allowWriteToggle.requestFocus()
         }
     }
 
@@ -243,8 +291,4 @@ class FaroFragment : Fragment() {
         } catch (_: Exception) {}
         return null
     }
-}
-
-private fun kotlin.coroutines.CoroutineContext.cancelChildren() {
-    this[kotlinx.coroutines.Job]?.children?.forEach { it.cancel() }
 }
