@@ -88,6 +88,7 @@ docker-compose up
 cd backend
 pip install -r requirements.txt
 python app.py                # API on http://localhost:5050
+# or, to keep it running in the background: python serve.py (debug off, localhost only)
 
 # Frontend (in a second terminal)
 cd frontend

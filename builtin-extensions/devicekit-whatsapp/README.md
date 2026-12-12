@@ -49,6 +49,28 @@ driver off any WhatsApp build newer than the one it was checked on.
 5. Go live: set `dry_run` off and `daily_enabled` on. The schedule ticks every 5 minutes and
    sends once a day, after the send time.
 
+## Keep it running (Windows)
+
+The daily send only happens while the DeviceKit backend runs. `backend/serve.py` runs it as a
+background service: no console, debug and reloader off (the reloader would start a second set of
+job workers), `127.0.0.1` only, output in `backend/output/logs/devicekit-service.log`, and it
+exits if port 7317 already answers. Start it at login with a scheduled task:
+
+```powershell
+cd backend
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+$be = (Get-Location).Path
+Register-ScheduledTask -TaskName DeviceKit `
+  -Action (New-ScheduledTaskAction -Execute "$be\.venv\Scripts\pythonw.exe" -Argument "`"$be\serve.py`"" -WorkingDirectory $be) `
+  -Trigger (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME") `
+  -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit 0 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew)
+Start-ScheduledTask DeviceKit
+```
+
+`Stop-ScheduledTask DeviceKit` before running the dev backend (`dev.ps1`), and
+`Start-ScheduledTask DeviceKit` after. The PC must be on and logged in at the send time.
+
 ## Routes
 
 | Route | What it does |
