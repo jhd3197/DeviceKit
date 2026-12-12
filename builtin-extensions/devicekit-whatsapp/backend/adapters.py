@@ -10,9 +10,10 @@ the phone's language. Everything up to the Send tap is safe to retry; after the 
 ['tapped']`` is set, and a failure from then on raises :class:`SendUnverified`, which the daily job
 never retries (the message may already be out).
 
-The ``2.25-2.26`` adapters were written against 2.26.48.77 on a Galaxy A13 (Android 13). A WhatsApp
-update that moves these screens gets a new adapter; until then the version ceiling keeps the driver
-from tapping a build nobody checked.
+The ``2.25-2.26`` adapters were checked with dry runs on 2.26.48.77 on a Galaxy A13 (Android 13,
+English UI) on 2026-12-12: chat links, a number not on WhatsApp, the Channel, the daily job against
+the real feed. A WhatsApp update that moves these screens gets a new adapter; until then the
+version ceiling keeps the driver from tapping a build nobody checked.
 """
 import re
 import time
@@ -127,11 +128,15 @@ def guard_screen(ctx):
 
 
 def check_prefilled(ctx):
-    """The composer holds the start of our text, so Send sends what we meant."""
-    want = norm(ctx.vars["text"])[:24]
+    """The composer holds the whole message (whitespace and markup aside), so Send sends exactly
+    what we meant. On the phone a 594-character post with emoji and line breaks arrived intact."""
+    want = norm(ctx.vars["text"])
     got = norm(UI(ctx).text("entry"))
-    if not want or want not in got:
-        raise AppDriverError("the composer does not hold the message (prefill failed); nothing sent")
+    if not want or got != want:
+        detail = "it is empty" if not got else f"it holds {len(got)} of {len(want)} characters"
+        if got and got != want[:len(got)]:
+            detail = "it holds different text"
+        raise AppDriverError(f"the composer does not hold the whole message ({detail}); nothing sent")
     return "message is in the composer"
 
 
@@ -178,47 +183,117 @@ def leave(ctx):
 # FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK. Without them, a WhatsApp task left in the
 # background swallows every other link instead of coming to the front (seen on 2.26.48.77).
 LINK_FLAGS = "0x10008000"
-LAUNCH_WAIT = 6.0
+LAUNCH_WAIT = 8.0
+HOME_WAIT = 3.0
+
+
+def send_home(ctx, ui=None):
+    """Put WhatsApp in the background. A dialog or picker an earlier run left in front (the
+    "isn't on WhatsApp" box, say) makes the next chat link land on WhatsApp's home screen
+    instead of the chat; seen every time on 2.26.48.77."""
+    ui = ui or UI(ctx)
+    if ui.current().get("package") != ctx.package:
+        return
+    leave(ctx)
+    deadline = time.time() + HOME_WAIT
+    while ui.current().get("package") == ctx.package and time.time() < deadline:
+        ctx.sleep(0.3)
+
+
+def link_landed(ctx, ui):
+    """The link reached a screen guard_screen can judge: the composer, the "not on WhatsApp"
+    message, an update screen or a registration screen."""
+    cur = ui.current()
+    if cur.get("package") != ctx.package:
+        return False
+    activity = str(cur.get("activity") or "").lower()
+    if any(a in activity for a in REGISTRATION_ACTIVITIES):
+        return True
+    return ui.exists("entry") or bool(ui.screen_has(NOT_ON_WHATSAPP + OUTDATED))
 
 
 def open_chat_link(ctx):
     """Open the recipient's chat with the text filled in. The link is percent-encoded (no spaces,
     quotes or '&' left bare) and aimed at the package so the other WhatsApp never answers it.
-    Relaunches once if WhatsApp is not in front after LAUNCH_WAIT (nothing has been typed yet)."""
+    WhatsApp goes to the background first; the link counts as opened only once it shows a screen
+    guard_screen can judge, and is fired once more if it does not (nothing is typed before)."""
     url = (f"https://api.whatsapp.com/send?phone={ctx.vars['phone']}"
            f"&text={quote(ctx.vars['text'], safe='')}")
     command = f"am start -f {LINK_FLAGS} -a android.intent.action.VIEW -d '{url}' -p {ctx.package}"
     ui = UI(ctx)
     for attempt in (1, 2):
+        send_home(ctx, ui)
         ctx.shell(command)
         deadline = time.time() + LAUNCH_WAIT
         while time.time() < deadline:
-            if ui.current().get("package") == ctx.package:
+            if link_landed(ctx, ui):
                 return "opened the chat link" + (" (second try)" if attempt == 2 else "")
             ctx.sleep(0.5)
+    cur = ui.current()
+    if cur.get("package") == ctx.package:
+        return "opened the chat link (screen not recognised)"   # guard_screen names the problem
     raise AppDriverError(f"WhatsApp did not come to the front after opening the chat link twice "
-                         f"(on {ui.current().get('package')})")
+                         f"(on {cur.get('package')})")
 
 
 # --------------------------------------------------------------------------- post_channel
-UPDATES_TAB = ("Updates", "Novedades")
+UPDATES_TAB = ("Updates", "Novedades")          # each tab carries its name as content-desc
+HOME_TIMEOUT = 10.0
+
+
+def launcher_activity(ctx):
+    """WhatsApp's launcher component as the phone resolves it (``am start -p`` with the launcher
+    category does not resolve on Android 13), else the one 2.26 ships."""
+    out = ctx.shell(f"cmd package resolve-activity --brief -a android.intent.action.MAIN "
+                    f"-c android.intent.category.LAUNCHER {ctx.package}") or ""
+    for line in reversed(out.strip().splitlines()):
+        line = line.strip()
+        if line.startswith(ctx.package + "/"):
+            return line
+    return f"{ctx.package}/com.whatsapp.Main"
+
+
+def open_home(ctx, ui):
+    """Start WhatsApp on its home screen (the one with the tab bar). A plain launch resumes the
+    last screen, usually the chat the last link opened, where the tab bar is hidden; a launch
+    with a cleared task starts at home. Steps back at most three times if it still is not."""
+    send_home(ctx, ui)
+    ctx.shell(f"am start -f {LINK_FLAGS} -n {launcher_activity(ctx)}")
+    deadline = time.time() + HOME_TIMEOUT
+    while time.time() < deadline:
+        if ui.exists("bottom_nav"):
+            return True
+        ctx.sleep(0.5)
+    for _ in range(3):
+        if ui.current().get("package") != ctx.package:
+            return False
+        ctx.control.press("back")
+        ctx.sleep(1)
+        if ui.exists("bottom_nav", timeout=1.0):
+            return True
+    return False
 
 
 def open_channel(ctx):
-    """Open the app, go to the Updates tab and open the channel by its exact name."""
-    ctx.open_app()
-    ctx.sleep(2)
+    """Open WhatsApp's home screen, the Updates tab, then the channel by its exact name."""
     ui = UI(ctx)
-    for label in UPDATES_TAB:
-        if ui.d(text=label).exists(timeout=2.0):
-            ui.d(text=label).click()
+    if not open_home(ctx, ui):
+        cur = ui.current()
+        raise AppDriverError(f"WhatsApp's home screen did not open "
+                             f"(on {cur.get('package')}/{cur.get('activity')})")
+    for label, wait in zip(UPDATES_TAB, (3.0, 0.5)):
+        tab = ui.d(description=label)
+        if tab.exists(timeout=wait):
+            tab.click()
             break
     else:
         raise AppDriverError("could not find the Updates tab")
     name = ctx.vars["channel"]
-    row = ui.d(text=name)
+    row = ui.d(resourceId=ui.rid("conversations_row_contact_name"), text=name)
     if not row.exists(timeout=5.0):
-        raise AppDriverError(f"channel '{name}' is not in the Updates tab")
+        row = ui.d(text=name)
+        if not row.exists(timeout=1.0):
+            raise AppDriverError(f"channel '{name}' is not in the Updates tab")
     row.click()
     ctx.sleep(1)
     return f"opened channel '{name}'"

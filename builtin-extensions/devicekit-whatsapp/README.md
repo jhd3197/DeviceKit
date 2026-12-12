@@ -11,15 +11,22 @@ app, so keep the volume to what a person would send: a daily post to people who 
 ## How a send works
 
 1. Wake the screen; refuse if a lock screen is up (the taps cannot pass a PIN).
-2. `am start` an `https://api.whatsapp.com/send?phone=<digits>&text=<encoded>` link aimed at
-   the package, which opens the chat with the text filled in.
+2. Send WhatsApp to the background, then `am start` (new, cleared task) an
+   `https://api.whatsapp.com/send?phone=<digits>&text=<encoded>` link aimed at the package, which
+   opens the chat with the text filled in. Without the trip to the background, a dialog an earlier
+   refusal left up makes the link land on WhatsApp's home screen.
 3. Refuse anything but a chat composer: WhatsApp not set up, a number that is not on WhatsApp, an
    update or expiry screen.
-4. Check that the composer holds the message, then tap Send (or, in dry run, clear it).
+4. Check that the composer holds the whole message, then tap Send (or, in dry run, clear it).
 5. Confirm the composer emptied. If it did not, the send is **unverified**: never retried, and a
    `whatsapp.send.failed` notification goes out.
 
-Everything before the Send tap is safe to retry. The version ceiling (`max_app_version`) keeps the
+A Channel post starts WhatsApp's launcher activity in a cleared task (a plain launch resumes the
+last chat, where the tab bar is hidden), taps the tab whose description is `Updates`/`Novedades`,
+opens the channel by its exact name and types the message.
+
+After any refusal the phone goes back to its home screen. Everything before the Send tap is safe
+to retry. The version ceiling (`max_app_version`) keeps the
 driver off any WhatsApp build newer than the one it was checked on.
 
 ## Setup

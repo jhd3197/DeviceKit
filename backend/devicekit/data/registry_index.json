@@ -121,7 +121,7 @@
         "supported_versions": ">=2.25.0 <2.27.0",
         "provision": "play_store"
       },
-      "sha256": "33b94fef7eff872a729ee61d52420dfee783239f64b8296304d77b558e339fdc",
+      "sha256": "b2a712eb401781fb0314cf83c2dfc8e398f7f21155b259d43e73eca6a3a3083e",
       "repo": "https://github.com/jhd3197/devicekit",
       "homepage": "https://github.com/jhd3197/devicekit"
     },

@@ -179,12 +179,25 @@ def _result(result, **extra):
             "steps": result["steps"], **extra}
 
 
+def _run_flow(flow, device_id, variables):
+    """Run a flow; after a refusal, go back to the home screen so a dialog the refusal left up
+    (the "not on WhatsApp" box) cannot catch the next recipient's link."""
+    try:
+        return build_driver().run(flow, device_id, variables=variables)
+    except appdriver.AppDriverError:
+        try:
+            devicekit_sdk.device_control(SLUG, device_id).press("home")
+        except Exception:  # noqa: BLE001 - best effort; the next run sends WhatsApp home anyway
+            pass
+        raise
+
+
 def send_direct(device_id, phone, text, dry=None):
     """Send ``text`` to ``phone`` from ``device_id`` (dry run per config unless ``dry`` is given).
     Raises an AppDriverError subclass on every refusal; ``adapters.SendUnverified`` after a tap."""
     dry = dry_run() if dry is None else bool(dry)
     digits = phone_digits(phone)
-    result = build_driver().run("send_direct", device_id, variables={
+    result = _run_flow("send_direct", device_id, {
         "phone": digits, "text": clean_text(text), "dry_run": dry})
     return _result(result, phone=digits)
 
@@ -194,7 +207,7 @@ def post_channel(device_id, text, channel=None, dry=None):
     name = (channel or channel_name()).strip()
     if not name:
         raise ValueError("no channel_name configured")
-    result = build_driver().run("post_channel", device_id, variables={
+    result = _run_flow("post_channel", device_id, {
         "channel": name, "text": clean_text(text), "dry_run": dry})
     return _result(result, channel=name)
 

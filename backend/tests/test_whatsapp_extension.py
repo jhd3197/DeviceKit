@@ -36,6 +36,8 @@ class _El:
         return self.rid.split(":id/")[-1] if self.rid else None
 
     def exists(self, timeout=0):
+        if self.p.package != PKG:
+            return False
         if self.txt is not None:
             return self.txt in self.p.screen
         return self._name() in self.p.ids
@@ -71,6 +73,10 @@ class _Phone:
         self.ids = set()
         self.screen = []
         self.activity = "com.whatsapp.HomeActivity"
+        self.package = PKG                 # the app in front
+        self.dialog = False                # the "not on WhatsApp" box is still up in WhatsApp
+        self.last = None
+        self.cut = None                    # the link fills only this many characters
         self.clicks, self.sent, self.links = [], [], []
         self.stuck = False                 # Send tapped but the composer does not empty
         self.not_on_whatsapp = False
@@ -78,16 +84,31 @@ class _Phone:
         self.locked = False
         self.channels = ["Tunotica"]
 
+    def go_home(self):
+        if self.package == PKG:
+            self.last = self.activity      # what a plain launch resumes
+        self.package, self.activity = "com.sec.android.app.launcher", "Launcher"
+
+    def open_home(self):
+        self.package, self.activity = PKG, "com.whatsapp.home.ui.HomeActivity"
+        self.screen, self.ids, self.dialog = ["Chats", "Updates"], {"bottom_nav"}, False
+
     def open_link(self, url):
         self.links.append(url)
+        if self.package == PKG and self.dialog:
+            # Seen on 2.26.48.77: with the box still in front, the link lands on WhatsApp's home.
+            self.activity, self.ids, self.screen = "com.whatsapp.home.ui.HomeActivity", set(), ["Chats"]
+            return
+        self.package = PKG
         if not self.registered:
             self.activity = "com.whatsapp.registration.app.EULA"
             return
         if self.not_on_whatsapp:
             self.screen = ["The phone number +58 412 isn't on WhatsApp."]
+            self.dialog = True
             return
         q = parse_qs(urlparse(url).query)
-        self.composer = q.get("text", [""])[0]
+        self.composer = q.get("text", [""])[0][:self.cut]
         self.ids = {"entry", "send"}
         self.activity = "com.whatsapp.Conversation"
 
@@ -96,18 +117,21 @@ class _Dev:
     def __init__(self, phone):
         self.p = phone
 
-    def __call__(self, resourceId=None, text=None):
-        return _El(self.p, rid=resourceId, text=text)
+    def __call__(self, resourceId=None, text=None, description=None):
+        return _El(self.p, rid=resourceId, text=text if text is not None else description)
 
     def dump_hierarchy(self):
         return "<hierarchy>" + "".join(f'<node text="{t}"/>' for t in self.p.screen) + "</hierarchy>"
 
     def app_current(self):
-        return {"package": PKG, "activity": self.p.activity}
+        return {"package": self.p.package, "activity": self.p.activity}
 
     def app_start(self, package):
-        self.p.screen = ["Chats", "Updates"]
-        self.p.activity = "com.whatsapp.HomeActivity"
+        # A plain launch resumes the last screen: after a chat link, that chat (no tab bar).
+        if self.p.last == "com.whatsapp.Conversation":
+            self.p.package, self.p.activity, self.p.screen = PKG, self.p.last, []
+            return
+        self.p.open_home()
 
 
 class _Host(ExtensionsMixin, AutomationMixin, FleetQueryMixin, JobsMixin, NotificationsMixin):
@@ -134,6 +158,8 @@ class _Host(ExtensionsMixin, AutomationMixin, FleetQueryMixin, JobsMixin, Notifi
 
     def press_action(self, action, device_id):
         self.phone.clicks.append(f"press:{action}")
+        if action == "home":
+            self.phone.go_home()
 
     def run_adb_command(self, args, device=None):
         joined = " ".join(args) if isinstance(args, list) else args
@@ -141,6 +167,12 @@ class _Host(ExtensionsMixin, AutomationMixin, FleetQueryMixin, JobsMixin, Notifi
             return f"versionName={self.phone.version}\n" if self.phone.version else ""
         if "dumpsys window" in joined:
             return f"isKeyguardShowing={'true' if self.phone.locked else 'false'}"
+        if "KEYCODE_HOME" in joined:
+            self.phone.go_home()
+        if "resolve-activity" in joined:
+            return f"priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n{PKG}/com.whatsapp.Main"
+        if "am start" in joined and f"-n {PKG}/com.whatsapp.Main" in joined:
+            self.phone.open_home()
         if "am start" in joined and "-d" in joined:
             url = joined.split("-d ", 1)[1].split(" -p ")[0].strip("'")
             self.phone.open_link(url)
@@ -269,6 +301,7 @@ def test_unconfirmed_send_raises_unverified(fresh_db, monkeypatch):
     (lambda p: setattr(p, "registered", False), "not set up"),
     (lambda p: setattr(p, "not_on_whatsapp", True), "not on WhatsApp"),
     (lambda p: setattr(p, "locked", True), "locked"),
+    (lambda p: setattr(p, "cut", 40), "does not hold the whole message"),
 ])
 def test_refuses_before_tapping(fresh_db, setup, message):
     from devicekit_sdk import appdriver
@@ -278,6 +311,25 @@ def test_refuses_before_tapping(fresh_db, setup, message):
         _mod("driver").send_direct(DEV, PHONE, TEXT)
     assert message in str(e.value)
     assert c.phone.sent == []
+
+
+def test_bad_number_does_not_catch_the_next_link(fresh_db, monkeypatch):
+    """On the phone, the "not on WhatsApp" box left in front made the next chat link land on
+    WhatsApp's home screen. A refusal now goes home, and every link starts with WhatsApp in the
+    background, even if something brought the box back to the front."""
+    from devicekit_sdk import appdriver
+    c = _client()
+    adapters, driver = _mod("adapters"), _mod("driver")
+    monkeypatch.setattr(adapters, "ENTRY_TIMEOUT", 0.2)
+    monkeypatch.setattr(adapters, "LAUNCH_WAIT", 0.2)
+    c.phone.not_on_whatsapp = True
+    with pytest.raises(appdriver.AppDriverError, match="not on WhatsApp"):
+        driver.send_direct(DEV, "+1 305 555 0100", TEXT)
+    assert c.phone.package != PKG and c.phone.dialog
+    c.phone.not_on_whatsapp = False
+    c.phone.package = PKG
+    r = driver.send_direct(DEV, PHONE, TEXT)
+    assert r["steps"][1] == "opened the chat link" and r["steps"][2] == "chat composer open"
 
 
 def test_version_policy(fresh_db):
@@ -299,6 +351,17 @@ def test_post_channel(fresh_db):
     c = _client(dry_run=False, channel_name="Tunotica")
     r = _mod("driver").post_channel(DEV, TEXT)
     assert r["channel"] == "Tunotica" and c.phone.sent == [TEXT]
+
+
+def test_post_channel_after_a_chat(fresh_db):
+    """On the phone a plain launch resumed the chat the last link opened, where the tab bar is
+    hidden. The channel flow starts WhatsApp on its home screen instead."""
+    c = _client(dry_run=False, channel_name="Tunotica")
+    driver = _mod("driver")
+    driver.send_direct(DEV, PHONE, TEXT)
+    r = driver.post_channel(DEV, "Canal: " + TEXT)
+    assert r["steps"][1] == "opened channel 'Tunotica'"
+    assert c.phone.sent == [TEXT, "Canal: " + TEXT]
 
 
 def test_device_resolution(fresh_db):
