@@ -1,0 +1,54 @@
+{
+  "name": "devicekit-whatsapp",
+  "display_name": "WhatsApp Business (Daily Sender)",
+  "version": "1.0.0",
+  "category": "integration",
+  "description": "Send a daily WhatsApp message from a phone running WhatsApp Business: fetch the day's post from a JSON feed, open each recipient's chat with the text filled in, tap Send and confirm it left. Version-keyed UI adapters refuse to tap a WhatsApp build they were not taught, a per-day ledger never sends the same post twice (an unconfirmed send is never retried), and a dry-run mode types the message and clears it without sending. Can also post to a WhatsApp Channel the account administers.",
+  "author": "Juan Denis",
+  "permissions": ["device.control", "adb", "network"],
+  "min_devicekit_version": "1.0.0",
+
+  "device_requirements": {
+    "package": "com.whatsapp.w4b",
+    "supported_versions": ">=2.25.0 <2.27.0",
+    "provision": "play_store"
+  },
+
+  "entry_point": "routes:bp",
+  "url_prefix": "/ext/devicekit-whatsapp",
+  "models": "models:register",
+  "step_types": "steps:register",
+  "ai_tools": "tools:register",
+  "lifecycle": { "install": "lifecycle:on_install", "uninstall": "lifecycle:on_uninstall" },
+
+  "jobs": [
+    { "kind": "devicekit_whatsapp.tick", "handler": "daily:tick" }
+  ],
+  "schedules": [
+    {
+      "name": "devicekit-whatsapp-daily",
+      "kind": "devicekit_whatsapp.tick",
+      "interval_seconds": 300,
+      "startup_delay_seconds": 60,
+      "max_attempts": 1
+    }
+  ],
+
+  "config_schema": {
+    "package": { "type": "text", "label": "App package (default com.whatsapp.w4b, WhatsApp Business)", "secret": false },
+    "device_id": { "type": "text", "label": "Device serial to send from (blank = the only connected device)", "secret": false },
+    "feed_url": { "type": "text", "label": "Feed URL (JSON with a posts list: key, available, text)", "secret": false },
+    "feed_token": { "type": "text", "label": "Feed bearer token", "secret": true },
+    "post_key": { "type": "text", "label": "Post to send each day (feed key, default piezas)", "secret": false },
+    "recipients": { "type": "text", "label": "Recipients, one per line or comma: 'Name: +58 412 1234567'", "secret": false },
+    "channel_name": { "type": "text", "label": "Channel name, exactly as shown in the app (for channel posts)", "secret": false },
+    "post_to_channel": { "type": "boolean", "label": "Also post the daily message to the channel", "secret": false },
+    "send_time": { "type": "text", "label": "Daily send time, HH:MM (default 07:00)", "secret": false },
+    "timezone": { "type": "text", "label": "Time zone of the send time (default America/Caracas)", "secret": false },
+    "catch_up_minutes": { "type": "number", "label": "Still send this many minutes late, e.g. after the PC slept (default 120)", "secret": false },
+    "daily_enabled": { "type": "boolean", "label": "Daily sending on", "secret": false },
+    "dry_run": { "type": "boolean", "label": "Dry run: type the message, then clear it without sending (default on)", "secret": false },
+    "max_app_version": { "type": "text", "label": "Version ceiling (e.g. 2.26.48 stays on that build; refuses newer)", "secret": false },
+    "device_max_versions": { "type": "text", "label": "Per-device ceilings (JSON map: serial -> version)", "secret": false }
+  }
+}

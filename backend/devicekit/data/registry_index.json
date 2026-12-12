@@ -105,6 +105,27 @@
       "homepage": "https://github.com/jhd3197/devicekit"
     },
     {
+      "slug": "devicekit-whatsapp",
+      "display_name": "WhatsApp Business (Daily Sender)",
+      "description": "Send a daily WhatsApp message from a phone running WhatsApp Business: fetch the day's post from a JSON feed, open each recipient's chat with the text filled in, tap Send and confirm it left. Version-keyed adapters refuse a build they were not taught, a per-day ledger never sends a post twice (an unconfirmed send is never retried), and dry run types the message and clears it. Can also post to a Channel the account administers.",
+      "version": "1.0.0",
+      "category": "integration",
+      "author": "Juan Denis",
+      "first_party": true,
+      "bundled": true,
+      "permissions": ["device.control", "adb", "network"],
+      "min_devicekit_version": "1.0.0",
+      "max_devicekit_version": null,
+      "device_requirements": {
+        "package": "com.whatsapp.w4b",
+        "supported_versions": ">=2.25.0 <2.27.0",
+        "provision": "play_store"
+      },
+      "sha256": "33b94fef7eff872a729ee61d52420dfee783239f64b8296304d77b558e339fdc",
+      "repo": "https://github.com/jhd3197/devicekit",
+      "homepage": "https://github.com/jhd3197/devicekit"
+    },
+    {
       "slug": "devicekit-appium",
       "display_name": "Appium Bridge",
       "description": "Drive devices through an Appium server: contributes an appium.run step type and appium.session_count fleet-query field.",
