@@ -76,7 +76,7 @@ class AppRoutes(private val context: Context) : RouteHandler {
                 put("package", packageName)
                 put("label", appInfo?.let { pm.getApplicationLabel(it).toString() } ?: packageName)
                 put("version_name", pkg.versionName)
-                put("version_code", pkg.longVersionCode)
+                put("version_code", androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pkg))
                 put("is_system", (appInfo?.flags ?: 0) and ApplicationInfo.FLAG_SYSTEM != 0)
                 put("enabled", appInfo?.enabled ?: false)
                 put("target_sdk", appInfo?.targetSdkVersion ?: 0)
@@ -201,7 +201,7 @@ class AppRoutes(private val context: Context) : RouteHandler {
             put("package", pkg.packageName)
             put("label", appInfo?.let { pm.getApplicationLabel(it).toString() } ?: pkg.packageName)
             put("version_name", pkg.versionName)
-            put("version_code", pkg.longVersionCode)
+            put("version_code", androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pkg))
             put("is_system", (appInfo?.flags ?: 0) and ApplicationInfo.FLAG_SYSTEM != 0)
             put("enabled", appInfo?.enabled ?: false)
         }

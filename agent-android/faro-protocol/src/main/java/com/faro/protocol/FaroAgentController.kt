@@ -57,17 +57,19 @@ object FaroAgentController {
     fun start(context: Context): FaroStatus {
         init(context)
         acquireLocks(context)
-        prefs(context).edit().putBoolean(KEY_ENABLED, true).apply()
+        setEnabledPreference(context, true)
         return parse(FaroNative.nativeSetEnabled(true, DEFAULT_PORT))
     }
 
     @Synchronized
-    fun stop(context: Context): FaroStatus {
+    fun stop(context: Context, disable: Boolean = true): FaroStatus {
         init(context)
-        prefs(context).edit().putBoolean(KEY_ENABLED, false).apply()
-        val status = parse(FaroNative.nativeSetEnabled(false, 0))
-        releaseLocks()
-        return status
+        if (disable) setEnabledPreference(context, false)
+        return try {
+            parse(FaroNative.nativeSetEnabled(false, 0))
+        } finally {
+            releaseLocks()
+        }
     }
 
     fun status(context: Context): FaroStatus {
@@ -103,6 +105,10 @@ object FaroAgentController {
     }
 
     /** Whether the user left the agent enabled — for BootReceiver / service. */
+    fun setEnabledPreference(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+    }
+
     fun isEnabled(context: Context): Boolean =
         prefs(context).getBoolean(KEY_ENABLED, false)
 
