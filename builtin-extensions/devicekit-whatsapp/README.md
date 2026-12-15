@@ -23,7 +23,9 @@ app, so keep the volume to what a person would send: a daily post to people who 
 
 A Channel post starts WhatsApp's launcher activity in a cleared task (a plain launch resumes the
 last chat, where the tab bar is hidden), taps the tab whose description is `Updates`/`Novedades`,
-opens the channel by its exact name and types the message.
+opens the channel by its exact name and types the message. If the channel has no row there, it
+looks in `Chats`, where WhatsApp announced that Channels move around 2026-12-20. Two rows with the
+name, or a chat that only shares it, are refused before anything is typed.
 
 After any refusal the phone goes back to its home screen. Everything before the Send tap is safe
 to retry. The version ceiling (`max_app_version`) keeps the

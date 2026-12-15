@@ -45,6 +45,10 @@ class _El:
     def get_text(self):
         return self.p.composer if self._name() == "entry" else ""
 
+    @property
+    def count(self):
+        return self.p.screen.count(self.txt) if self.txt is not None else int(self.exists())
+
     def click(self):
         self.p.clicks.append(self._name() or self.txt)
         if self._name() == "send":
@@ -55,6 +59,7 @@ class _El:
             self.p.screen = list(self.p.channels)
         elif self.txt in self.p.channels:
             self.p.ids = {"entry", "send"}
+            self.p.selected_channel = self.txt
             self.p.activity = "com.whatsapp.newsletter.NewsletterActivity"
 
     def clear_text(self):
@@ -121,7 +126,14 @@ class _Dev:
         return _El(self.p, rid=resourceId, text=text if text is not None else description)
 
     def dump_hierarchy(self):
-        return "<hierarchy>" + "".join(f'<node text="{t}"/>' for t in self.p.screen) + "</hierarchy>"
+        from xml.etree.ElementTree import Element, SubElement, tostring
+        root = Element("hierarchy")
+        for title in self.p.screen:
+            SubElement(root,"node",text=title)
+        if self.p.activity == "com.whatsapp.newsletter.NewsletterActivity":
+            for rid, value in (("conversation_contact_name",self.p.selected_channel),("newsletter_icon",""),("entry",self.p.composer)):
+                SubElement(root,"node",{"text":value,"resource-id":PKG+":id/"+rid,"package":PKG,"visible-to-user":"true"})
+        return tostring(root,encoding="unicode")
 
     def app_current(self):
         return {"package": self.p.package, "activity": self.p.activity}

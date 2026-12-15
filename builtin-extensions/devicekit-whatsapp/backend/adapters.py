@@ -16,6 +16,7 @@ the real feed. A WhatsApp update that moves these screens gets a new adapter; un
 version ceiling keeps the driver from tapping a build nobody checked.
 """
 import re
+import xml.etree.ElementTree as ET
 import time
 from urllib.parse import quote
 
@@ -238,6 +239,7 @@ def open_chat_link(ctx):
 
 # --------------------------------------------------------------------------- post_channel
 UPDATES_TAB = ("Updates", "Novedades")          # each tab carries its name as content-desc
+CHATS_TAB = ("Chats",)                          # the same word in Spanish
 HOME_TIMEOUT = 10.0
 
 
@@ -274,33 +276,76 @@ def open_home(ctx, ui):
     return False
 
 
+def open_tab(ui, labels):
+    """Tap the home tab that carries one of these names; False when none is there."""
+    for label, wait in zip(labels, (3.0, 0.5)):
+        tab = ui.d(description=label)
+        if tab.exists(timeout=wait):
+            tab.click()
+            return True
+    return False
+
+
+def find_channel(ui, name):
+    """The channel's row by its exact name, in Updates or else in Chats: WhatsApp announced that
+    Channels move there around 2026-12-20. Only a list row counts, because Updates also shows the
+    name on the channel's status. A chat can carry the name too: two rows are refused here, and a
+    lone chat by verify_channel once it is open, before anything is typed."""
+    seen = False
+    for labels in (UPDATES_TAB, CHATS_TAB):
+        if not open_tab(ui, labels):
+            continue
+        seen = True
+        row = ui.d(resourceId=ui.rid("conversations_row_contact_name"), text=name)
+        if row.exists(timeout=5.0):
+            if row.count != 1:
+                raise AppDriverError("Several channel rows match. Check the channel on the phone.")
+            return row
+    if not seen:
+        raise AppDriverError("could not find the Updates or Chats tab")
+    raise AppDriverError(f"channel '{name}' is not in the Updates or Chats tab")
+
+
 def open_channel(ctx):
-    """Open WhatsApp's home screen, the Updates tab, then the channel by its exact name."""
+    """Open WhatsApp's home screen, then the channel by its exact name, in Updates or Chats."""
     ui = UI(ctx)
     if not open_home(ctx, ui):
         cur = ui.current()
         raise AppDriverError(f"WhatsApp's home screen did not open "
                              f"(on {cur.get('package')}/{cur.get('activity')})")
-    for label, wait in zip(UPDATES_TAB, (3.0, 0.5)):
-        tab = ui.d(description=label)
-        if tab.exists(timeout=wait):
-            tab.click()
-            break
-    else:
-        raise AppDriverError("could not find the Updates tab")
     name = ctx.vars["channel"]
-    row = ui.d(resourceId=ui.rid("conversations_row_contact_name"), text=name)
-    if not row.exists(timeout=5.0):
-        row = ui.d(text=name)
-        if not row.exists(timeout=1.0):
-            raise AppDriverError(f"channel '{name}' is not in the Updates tab")
-    row.click()
+    find_channel(ui, name).click()
     ctx.sleep(1)
     return f"opened channel '{name}'"
 
 
+def verify_channel(ctx, ui):
+    """A visible, unambiguous channel header must agree with the reviewed destination."""
+    try:
+        current = ui.current()
+        if current.get("package") != ctx.package or not current.get("activity"):
+            raise ValueError()
+        xml = ui.d.dump_hierarchy()
+        if len(xml) > 2_000_000 or "<!" in xml:
+            raise ValueError()
+        root = ET.fromstring(xml)
+        visible = [node for node in root.iter("node") if node.get("visible-to-user") == "true"
+                   and node.get("package") == ctx.package]
+        titles = [node.get("text") for node in visible if node.get("resource-id") == ui.rid("conversation_contact_name")]
+        ids = [node.get("resource-id") for node in visible]
+        markers = {ui.rid(name) for name in ("newsletter_icon", "newsletter_message_view_count",
+                                            "newsletter_quick_forwarding_pill_container_key")}
+        if (titles != [ctx.vars["channel"]] or ids.count(ui.rid("entry")) != 1 or
+                not markers.intersection(ids) or ui.current() != current):
+            raise ValueError()
+    except Exception:
+        raise AppDriverError("Could not confirm the selected channel. Check the channel on the phone.") from None
+
+
 def type_text(ctx):
-    UI(ctx).el("entry").set_text(ctx.vars["text"])
+    ui = UI(ctx)
+    verify_channel(ctx, ui)
+    ui.el("entry").set_text(ctx.vars["text"])
     return "typed the message"
 
 
