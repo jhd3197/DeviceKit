@@ -1,0 +1,15 @@
+{
+  "_readme": "Carrier and phone-maker apps that show ads or install other apps. To add one, append an entry: 'match' is a package name, or a prefix ending in '*'. Only add an app when its maker or a reliable write-up says what it does; 'why' is shown to the user.",
+  "apps": [
+    { "match": "com.dti.*", "maker": "Digital Turbine",
+      "why": "Digital Turbine's app for phone carriers. It advertises apps and can install them without asking." },
+    { "match": "com.digitalturbine.*", "maker": "Digital Turbine",
+      "why": "Made by Digital Turbine, which carriers pay to advertise and install apps." },
+    { "match": "com.aura.oobe.*", "maker": "ironSource Aura",
+      "why": "ironSource Aura (also called AppCloud). It suggests and installs apps during setup and after updates." },
+    { "match": "com.ironsource.appcloud*", "maker": "ironSource Aura",
+      "why": "ironSource AppCloud. It suggests and installs apps during setup and after updates." },
+    { "match": "com.samsung.android.appcloud", "maker": "ironSource Aura",
+      "why": "AppCloud for Samsung phones. It suggests and installs apps during setup and after updates." }
+  ]
+}

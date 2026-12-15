@@ -1,0 +1,37 @@
+{
+  "_readme": "'stores': who can install apps. kind 'store' = people use it by hand; kind 'maker' = the phone maker or a bundled app mostly installs through it on its own. An installer that is not listed counts as 'not a store'. 'core': refused always (a package name, or a prefix ending in '*'). 'driven': apps a DeviceKit extension drives without saying so in its manifest.",
+  "stores": {
+    "com.android.vending": { "label": "Google Play", "kind": "store", "page": "https://play.google.com/store/apps/details?id={package}" },
+    "com.sec.android.app.samsungapps": { "label": "the Galaxy Store", "kind": "maker", "page": "https://galaxystore.samsung.com/detail/{package}" },
+    "com.samsung.android.app.updatecenter": { "label": "Samsung's updater", "kind": "maker" },
+    "com.facebook.system": { "label": "Meta's built-in installer", "kind": "maker" },
+    "com.xiaomi.mipicks": { "label": "Xiaomi GetApps", "kind": "maker" },
+    "com.heytap.market": { "label": "the OPPO App Market", "kind": "maker" },
+    "com.huawei.appmarket": { "label": "Huawei AppGallery", "kind": "maker" },
+    "com.amazon.venezia": { "label": "the Amazon Appstore", "kind": "store" },
+    "org.fdroid.fdroid": { "label": "F-Droid", "kind": "store", "page": "https://f-droid.org/packages/{package}/" }
+  },
+  "core": {
+    "DeviceKit itself": ["com.devicekit.*", "org.devicekit.*"],
+    "DeviceKit uses it to control the phone": ["com.github.uiautomator*", "com.android.adbkeyboard", "com.alexal1.adbkeyboard"],
+    "Part of Android": [
+      "android", "com.android.settings", "com.android.systemui", "com.android.phone", "com.android.shell",
+      "com.android.stk*", "com.android.webview", "com.google.android.webview", "com.google.android.trichromelibrary*",
+      "com.google.android.gms*", "com.google.android.gsf*", "com.google.android.documentsui", "com.android.documentsui",
+      "com.google.android.packageinstaller", "com.android.packageinstaller",
+      "com.google.android.permissioncontroller", "com.android.permissioncontroller"
+    ],
+    "The phone gets its updates from it": ["com.android.vending", "com.sec.android.app.samsungapps", "com.samsung.android.app.updatecenter"],
+    "Basic phone app": [
+      "com.android.dialer", "com.google.android.dialer", "com.samsung.android.dialer",
+      "com.android.messaging", "com.google.android.apps.messaging", "com.samsung.android.messaging",
+      "com.android.contacts", "com.google.android.contacts", "com.samsung.android.app.contacts",
+      "com.android.camera*", "com.google.android.GoogleCamera", "com.sec.android.app.camera",
+      "com.android.deskclock", "com.google.android.deskclock", "com.sec.android.app.clockpackage",
+      "com.sec.android.app.myfiles", "com.samsung.vvm"
+    ]
+  },
+  "driven": {
+    "devicekit-browser": ["com.android.chrome"]
+  }
+}
