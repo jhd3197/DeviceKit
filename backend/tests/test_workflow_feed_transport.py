@@ -74,6 +74,23 @@ def test_tls_retrieval_uses_selected_origin_and_stops_on_redirect(trusted_server
     assert calls == [("/feed", name, "Bearer local-test-token"), ("/moved", name, "Bearer local-test-token")]
 
 
+def test_feed_finishes_when_final_read_closes_connection(trusted_server, monkeypatch):
+    # Some Python patch levels close the HTTP/1.0 socket as soon as the
+    # declared number of bytes is consumed, before a second read returns EOF.
+    response = transport.http.client.HTTPResponse
+    read1 = response.read1
+
+    def close_at_length(self, n=-1):
+        data = read1(self, n)
+        if self.length == 0:
+            self.close()
+        return data
+
+    monkeypatch.setattr(response, "read1", close_at_length)
+    name, _ = trusted_server
+    assert transport.fetch("https://" + name + "/feed") == b"example"
+
+
 def test_only_public_destinations_and_clean_https_origins(monkeypatch):
     for url in ("http://feed.example.org", "https://user:pass@feed.example.org",
                 "https://feed.example.org/feed?token=private", "https://127.0.0.1/"):

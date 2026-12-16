@@ -104,16 +104,20 @@ def fetch(url, credential=None):
                         if size and (not re.fullmatch(r"[0-9]{1,10}", size) or int(size) > MAX_BYTES):
                             raise ValueError("The feed exceeds the 512 KiB limit.")
                         data = bytearray()
-                        while len(data) <= MAX_BYTES:
+                        # A final read can close both the response and its TLS
+                        # socket. Do not set a timeout on a closed socket.
+                        while len(data) <= MAX_BYTES and not response.isclosed():
                             secured.settimeout(remaining())
                             chunk = response.read1(min(16384, MAX_BYTES + 1 - len(data)))
                             if not chunk:
-                                remaining()
-                                if size and len(data) != int(size):
-                                    raise ValueError("The feed response was incomplete.")
-                                return bytes(data)
+                                break
                             data.extend(chunk)
-                        raise ValueError("The feed exceeds the 512 KiB limit.")
+                        remaining()
+                        if len(data) > MAX_BYTES:
+                            raise ValueError("The feed exceeds the 512 KiB limit.")
+                        if size and len(data) != int(size):
+                            raise ValueError("The feed response was incomplete.")
+                        return bytes(data)
     except (OSError, http.client.HTTPException):
         raise ValueError("Could not read the feed over verified HTTPS.") from None
 

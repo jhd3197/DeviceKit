@@ -25,15 +25,16 @@ try {
   }
   const nav = tab => page.click('.settings-nav a[href="/settings/' + tab + '"]')
   const save = () => page.click('.settings-footer .primary')
-  const saved = () => page.waitForFunction(() =>
-    document.querySelector('.settings-footer [role=status]')?.textContent === 'Changes saved'
-  )
+  const status = message => page.waitForFunction(expected =>
+    document.querySelector('.settings-footer [role=status]')?.textContent === expected, {}, message)
+  const saved = () => status('Changes saved')
   const discard = () => page.click('.settings-footer button:not(.primary)')
   await page.setViewport({ width: 1366, height: 850 })
   await page.goto(server.resolvedUrls.local[0] + 'settings', { waitUntil: 'networkidle2' })
   await wait('#instance-name')
   await shot('general')
   await page.type('#instance-name', ' Lab')
+  await status('Unsaved changes')
   await nav('streaming')
   await wait('dialog[open]')
   await page.keyboard.press('Escape')
@@ -68,8 +69,12 @@ try {
   await page.waitForFunction(() => location.pathname === '/settings/streaming')
   await wait('#stream-quality')
   assert.ok(page.url().endsWith('/settings/streaming?focus=setting:stream-quality'))
-  await page.type('#stream-fps', '1')
-  await page.goBack()
+  await page.focus('#stream-fps')
+  await page.keyboard.press('ArrowUp')
+  await status('Unsaved changes')
+  assert.equal(await page.$eval('#stream-fps', el => el.valueAsNumber), 11)
+  // A blocked history traversal stays on this page. Wait for the dialog itself.
+  await page.evaluate(() => history.back())
   await wait('dialog[open]')
   await page.click('dialog button:last-child')
   await wait('#instance-name')
