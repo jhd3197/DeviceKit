@@ -21,14 +21,7 @@ For a list that repeats a control on every row, load the screen and use **Look i
 
 In **Automations → Templates**, choose **Save Reader item**. Select `field-notes` or `reading-list`, add the template to Automations and run it on a phone with the Reader sample installed. Run Detail shows the item ID, the state before and after, and the number of save taps. Closing Reader between runs preserves the item.
 
-To install Reader on another Android phone, build the APK from the repository root using the Android SDK and the project's Gradle wrapper. Replace `SERIAL` with the authorized phone's ADB serial.
-
-```powershell
-Push-Location agent-android
-.\gradlew.bat :sample-reader:assembleDebug
-Pop-Location
-adb -s SERIAL install -r agent-android/sample-reader/build/outputs/apk/debug/sample-reader-debug.apk
-```
+The Windows preview does not ship the sample Reader app. If you do not have a compatible Reader installation, use the offline layout exercise above instead.
 
 The **Save Reader item** step is also available in the list and graph editors. A private template created from this step lets each installation choose its own item.
 
@@ -36,7 +29,7 @@ Reader 4 also tracks whether each profile has read an item. **Mark Reader item a
 
 The public Windows download omits the DeviceKit Agent and sample Reader APKs. A custom distribution built with `--reader-apk` can install the sample with `DeviceKit.cmd install-reader --device SERIAL`. Android must authorize the selected device. The host reserves its screen, verifies its foreground Android user and reports the installed version. Android shares an updated app binary across users of the same device.
 
-To rebuild the six compatibility fixtures, run `.\scripts\build_reader_versions.ps1` in the repository root. The APKs are under `agent-android/sample-reader/build/compat`. Version 1 uses the original Save button. Version 2 changes its identifier. Version 3 adds account binding. Version 4 adds the read state. Version 5 lets the paired agent confirm item state. Version 6 adds opt-in reminder collection.
+Reader version 1 uses the original Save button. Version 2 changes its identifier. Version 3 adds account binding. Version 4 adds the read state. Version 5 lets the paired agent confirm item state. Version 6 adds opt-in reminder collection.
 
 ### Rehearse on a phone
 
@@ -230,7 +223,7 @@ Queuing a manual graph captures its child and grandchild definitions. Activation
 
 After installing the review inbox on the local worker, an assigned run of **Field notes** completed on the original physical Reader phone. The item was saved before and after, with zero save taps on action revision 2. The isolated browser test also recorded and reloaded an observation, generated a digest and dismissed a shared post.
 
-The initial local release passed 238 backend tests covering automations, extensions, workers, approvals, backups and database migration. Its browser trial covered recording, repair, installation, publication and retirement at desktop and mobile widths. One connected Android phone passed a read-only capture and a queued verification on Home or Settings. Two simulated devices covered the layout change. The roadmap records subsequent physical Reader runs, dashboard checks and migration rehearsals. [Current verification results](plans/29-maintainable-phone-automations.md)
+The initial local release passed 238 backend tests covering automations, extensions, workers, approvals, backups and database migration. Its browser trial covered recording, repair, installation, publication and retirement at desktop and mobile widths. One connected Android phone passed a read-only capture and a queued verification on Home or Settings. Two simulated devices covered the layout change.
 
 For a repeatable browser smoke test, build the frontend, install the backend test dependencies including pytest, then run `python scripts/test_phone_tasks_browser.py` from the repository root. The test uses a temporary SQLite database, a local test server and sample screens. Set `CHROME_PATH` when Chrome is outside the default Windows installation. The device-free regression workflow runs on pushes and pull requests.
 
