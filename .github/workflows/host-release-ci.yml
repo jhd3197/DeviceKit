@@ -123,6 +123,23 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  verify-download:
+    needs: package-and-restore
+    # On a merge the publish job performs this same check before creating the tag.
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-host
+      - name: Verify the downloadable files on Linux
+        env:
+          VERSION: ${{ needs.package-and-restore.outputs.version }}
+        run: |
+          zip="DeviceKit-Windows-$VERSION.zip"
+          test -f "$zip"
+          sha256sum --check --strict "$zip.sha256"
+
   publish:
     needs: package-and-restore
     if: >-
@@ -149,7 +166,7 @@ jobs:
           test "$GITHUB_SHA" = "$MERGE_SHA"
           zip="DeviceKit-Windows-$VERSION.zip"
           tag="windows-v$VERSION"
-          sha256sum --check "$zip.sha256"
+          sha256sum --check --strict "$zip.sha256"
           gh release create "$tag" "$zip" "$zip.sha256" \
             --target "$MERGE_SHA" --prerelease --latest=false \
             --title "DeviceKit for Windows $VERSION" \

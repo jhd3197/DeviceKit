@@ -197,7 +197,8 @@ def main():
             packed = Path(tmp)/"download.zip"
             fingerprint = transfer_zip(staging, packed)
             sums = Path(tmp)/"download.sha256"
-            sums.write_text(f"{fingerprint}  {download.name}\n", encoding="utf-8")
+            # Some sha256sum implementations treat a trailing CR as part of the filename.
+            sums.write_text(f"{fingerprint}  {download.name}\n", encoding="utf-8", newline="\n")
             packed.rename(download)
             sums.rename(checksum_file)
             result.update(distribution=str(download), distribution_sha256=fingerprint)
