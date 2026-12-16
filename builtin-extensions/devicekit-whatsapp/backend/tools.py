@@ -29,8 +29,8 @@ def register(ai):
     @ai.tool(is_write=False)
     def preview(post_key: str = "", device_id: str = "") -> str:
         """Show the text today's daily WhatsApp message would contain, from the feed."""
-        post = driver.pick_post(driver.fetch_feed(), post_key or None)
-        state = "available" if post.get("available") else f"not available ({post.get('reason')})"
+        post, report = driver.read_edition(post_key or None)
+        state = report["message"]
         return f"[{post.get('key')}: {state}]\n{post.get('text') or ''}"
 
     @ai.tool(is_write=False)

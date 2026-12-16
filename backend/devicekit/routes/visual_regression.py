@@ -1,7 +1,10 @@
 """Visual regression testing routes (baselines + comparison reports)."""
 import base64
 
-from flask import Blueprint, jsonify, request, Response
+from flask import Blueprint, g, jsonify, request, Response
+
+from devicekit.services.run_reviews import owner_scope
+from devicekit.services.scopes import require_scope
 
 
 def make_blueprint(client, limiter):
@@ -118,7 +121,12 @@ def make_blueprint(client, limiter):
             return jsonify({'error': str(e)}), 500
 
     @bp.route('/automations/runs/<run_id>/regression-report')
+    @require_scope('automations:read')
     def regression_report(run_id):
+        run = client.get_automation_run(run_id)
+        workspace = getattr(getattr(g, 'principal', None), 'workspace_id', None)
+        if not run or run.get('owner_scope') != owner_scope(workspace):
+            return jsonify(error='Run not found'), 404
         report = client.generate_regression_report(run_id)
         if report is None:
             return jsonify({'error': 'Run not found'}), 404

@@ -83,7 +83,8 @@ def _make_step_executor(step_type):
         client = engine.client
         if client is None or not hasattr(client, "step_type_registry"):
             raise ValueError("No step-type registry available on this engine")
-        spec = client.step_type_registry().get(step_type)
+        from devicekit.services import workflow_screen
+        spec = workflow_screen.registered_spec(client, step_type)
         if spec is None:
             raise ValueError(f"Unknown step type: {step_type}")
         executor = spec.get("execute")
@@ -100,7 +101,9 @@ def _make_step_executor(step_type):
             trigger=engine.trigger,
         )
         device_id = config.pop("device_id", None) or engine.device_id
-        output = executor(client, config, device_id)
+        output = workflow_screen.execute_registered(client, spec, step_type, config, device_id)
+        if spec.get("output_schema"):
+            engine._record(node, result=output)
 
         # Legacy `store_as` capture keeps pre-graph `{{name}}` refs working, and the
         # flattened `{name}_{key}` derivations (plan 17) with them.

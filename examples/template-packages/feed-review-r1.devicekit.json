@@ -1,0 +1,133 @@
+{
+  "format": "devicekit-template/3",
+  "slug": "feed-review",
+  "release": 1,
+  "recipe": {
+    "name": "Collect a digest and request a follow-up",
+    "inputs": {
+      "2.source_id": {
+        "type": "feed",
+        "required": true
+      },
+      "5.workflow_id": {
+        "type": "workflow",
+        "required": true
+      }
+    },
+    "steps": [],
+    "graph": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "s1",
+          "type": "manual-trigger",
+          "config": {},
+          "position": {
+            "x": 0,
+            "y": 80
+          }
+        },
+        {
+          "id": "s2",
+          "type": "dk.collect_feed_items",
+          "config": {
+            "source_id": {
+              "$input": "2.source_id"
+            }
+          },
+          "position": {
+            "x": 260,
+            "y": 80
+          }
+        },
+        {
+          "id": "s3",
+          "type": "if",
+          "config": {
+            "rules": {
+              "kind": "group",
+              "combinator": "or",
+              "rules": [
+                {
+                  "kind": "condition",
+                  "left": "input.collected",
+                  "op": ">",
+                  "right": 0
+                },
+                {
+                  "kind": "condition",
+                  "left": "input.would_collect",
+                  "op": ">",
+                  "right": 0
+                }
+              ]
+            }
+          },
+          "position": {
+            "x": 520,
+            "y": 80
+          }
+        },
+        {
+          "id": "s4",
+          "type": "dk.prepare_feed_digest",
+          "config": {
+            "source_id": {
+              "$input": "2.source_id"
+            }
+          },
+          "position": {
+            "x": 780,
+            "y": 80
+          }
+        },
+        {
+          "id": "s5",
+          "type": "dk.propose_workflow",
+          "config": {
+            "workflow_id": {
+              "$input": "5.workflow_id"
+            },
+            "context_mode": "digest",
+            "item_source": "{{source_id}}",
+            "item_digest": "{{digest_id}}"
+          },
+          "position": {
+            "x": 1040,
+            "y": 80
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "e0",
+          "source": "s1",
+          "target": "s2"
+        },
+        {
+          "id": "e1",
+          "source": "s2",
+          "target": "s3"
+        },
+        {
+          "id": "e2",
+          "source": "s3",
+          "target": "s4",
+          "sourceHandle": "yes"
+        },
+        {
+          "id": "e3",
+          "source": "s4",
+          "target": "s5"
+        }
+      ],
+      "meta": {}
+    }
+  },
+  "checks": {},
+  "requires": {
+    "collect_feed_items": null,
+    "prepare_feed_digest": null,
+    "propose_workflow": null
+  }
+}

@@ -80,6 +80,8 @@ def _parameters(rule):
 
 def generate_openapi(app):
     """Build the OpenAPI 3.0 document for the ``/api/v1`` mirror from the live url_map."""
+    from devicekit.services.gate import agent_protocol
+    from devicekit.services.scopes import scope_for_request
     paths = {}
     tags = set()
     for rule in app.url_map.iter_rules():
@@ -122,9 +124,13 @@ def generate_openapi(app):
                     'application/json': {'schema': {'type': 'object'}}}}
             if public:
                 op['security'] = []
-            if scope:
-                op['x-required-scope'] = scope
-                note = f'Requires scope `{scope}` when authenticated with a `dk_` API key.'
+            machine = agent_protocol(stripped, method)
+            if machine:
+                op['security'] = [{'AgentToken': []}]
+            required_scope = scope or scope_for_request(stripped, method)
+            if required_scope and not (machine or public):
+                op['x-required-scope'] = required_scope
+                note = f'Requires scope `{required_scope}` when authenticated with a `dk_` API key.'
                 op['description'] = f"{op.get('description', '')}\n\n{note}".strip()
             item[method.lower()] = op
 
@@ -146,6 +152,8 @@ def generate_openapi(app):
         'paths': {p: paths[p] for p in sorted(paths)},
         'components': {
             'securitySchemes': {
+                'AgentToken': {'type': 'apiKey', 'in': 'header', 'name': 'X-Agent-Token',
+                               'description': 'Android agent transport credential. Enrolled devices also sign device-specific requests.'},
                 'ApiKeyAuth': {'type': 'apiKey', 'in': 'header', 'name': 'X-API-Key',
                                'description': 'Scoped machine key (`dk_…`), created under Settings → API Keys.'},
                 'BearerAuth': {'type': 'http', 'scheme': 'bearer',

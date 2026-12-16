@@ -14,9 +14,6 @@ logger = logging.getLogger(__name__)
 
 
 def _client_ip():
-    fwd = request.headers.get('X-Forwarded-For', '')
-    if fwd:
-        return fwd.split(',')[0].strip()
     return request.remote_addr
 
 

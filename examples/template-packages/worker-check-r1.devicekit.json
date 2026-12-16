@@ -1,0 +1,23 @@
+{
+  "format": "devicekit-template/1",
+  "slug": "worker-check",
+  "release": 1,
+  "recipe": {
+    "name": "Check the local worker",
+    "inputs": {},
+    "steps": [
+      {
+        "id": "s1",
+        "type": "wait",
+        "config": {
+          "delay": 250
+        }
+      }
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {
+    "wait": null
+  }
+}

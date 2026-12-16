@@ -1,11 +1,7 @@
 import json
 import logging
-import base64
 
 logger = logging.getLogger(__name__)
-
-# Step types that target UI elements and are eligible for self-healing
-UI_TARGETING_STEP_TYPES = {"tap_by_text", "tap_by_resource_id", "wait_for_element", "assert_element"}
 
 
 def _build_step_schema_description():
@@ -63,28 +59,9 @@ EXPLAIN_SYSTEM_PROMPT = """You are an automation documentation assistant. You wi
 Explain what the automation does in plain English, step by step. Be concise but clear.
 Format as a short paragraph followed by a numbered list of what each step does."""
 
-SELF_HEAL_SYSTEM_PROMPT = """You are an automation self-healing assistant for Android devices.
-
-{step_schema}
-
-A UI-targeting step has failed during automation execution. You are given:
-- The failed step config
-- The error message
-- The current UI hierarchy (accessibility tree)
-
-Your job is to find the correct element on the current screen and provide updated step config.
-
-Respond ONLY with valid JSON:
-{{
-  "healed": true/false,
-  "new_step": {{ "type": "...", "config": {{ ... }}, "label": "..." }},
-  "reasoning": "Why this fix should work"
-}}
-
-If you cannot find a suitable element, set "healed" to false and explain why in "reasoning".
-Do not include any markdown formatting or code fences in your response."""
-
-
+REPAIR_SYSTEM_PROMPT = """Choose the most plausible replacement for a missing Android resource ID
+from the provided visible resource IDs. Return only JSON with one field named resource_id.
+Use null when the choices are ambiguous. The operator will review the suggestion."""
 class NLAutomationMixin:
     """AI-powered natural language automation generation, refinement, explanation, and self-healing."""
 
@@ -216,60 +193,24 @@ class NLAutomationMixin:
             logger.warning(f"UI hierarchy fallback failed for {device_id}: {e}")
             return None
 
-    def self_heal_step(self, device_id, step, error_message):
-        """Attempt to heal a failed UI-targeting step using AI."""
+    def choose_repair_resource(self, original, choices):
+        """Request one resource ID. Provider output never supplies an executable action."""
         from prompture import Conversation, UsageSession
-
+        from devicekit.services import repair_usage
+        prompt = json.dumps({"missing":original, "visible_ids":choices})
+        model = self._get_nl_model()
+        charge = repair_usage.reserve(model, REPAIR_SYSTEM_PROMPT, prompt)
         session = UsageSession()
-        step_schema = _build_step_schema_description()
-        system_prompt = SELF_HEAL_SYSTEM_PROMPT.format(step_schema=step_schema)
-
-        conv = Conversation(
-            model_name=self._get_nl_model(),
-            system_prompt=system_prompt,
-            callbacks=self._nl_usage_callbacks(session),
-        )
-
-        # Gather context
-        hierarchy = None
-        screenshot_b64 = None
         try:
-            hierarchy = self.fetch_ui_hierarchy(device_id)
-        except Exception as e:
-            logger.warning(f"Could not fetch hierarchy for self-heal: {e}")
-
-        try:
-            data = self.take_screenshot(device_id)
-            if data:
-                screenshot_b64 = base64.b64encode(data).decode("ascii")
-        except Exception:
-            pass
-
-        user_message = (
-            f"Failed step:\n{json.dumps(step, indent=2)}\n\n"
-            f"Error: {error_message}\n\n"
-        )
-        if hierarchy:
-            user_message += f"Current UI hierarchy:\n{json.dumps(hierarchy, indent=2)[:6000]}\n\n"
-        if screenshot_b64:
-            user_message += "(Screenshot available but omitted for brevity)\n"
-
-        try:
-            response = conv.ask(user_message)
-            result = json.loads(response)
-            # Preserve original step metadata
-            if result.get("healed") and result.get("new_step"):
-                if "id" in step:
-                    result["new_step"]["id"] = step["id"]
-                if "order" in step:
-                    result["new_step"]["order"] = step["order"]
-            return result
-        except json.JSONDecodeError:
-            logger.error(f"Self-heal returned invalid JSON: {response[:200] if response else 'empty'}")
-            return {"healed": False, "new_step": step, "reasoning": "Failed to parse AI response"}
-        except Exception as e:
-            logger.error(f"Self-heal failed: {e}")
-            return {"healed": False, "new_step": step, "reasoning": str(e)}
+            conv = Conversation(model_name=model, system_prompt=REPAIR_SYSTEM_PROMPT,
+                                options={"max_tokens":repair_usage.OUTPUT_TOKENS}, callbacks=self._nl_usage_callbacks(session))
+            response = conv.ask(prompt)
+        finally:
+            repair_usage.finish(charge, session)
+        value = json.loads(response)
+        if isinstance(value, dict) and set(value) == {"resource_id"} and value["resource_id"] in choices:
+            return value["resource_id"]
+        return None
 
     # ------------------------------------------------------------------
     # Internal helpers

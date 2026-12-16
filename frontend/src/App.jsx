@@ -30,6 +30,10 @@ import RemoteADB from './views/RemoteADB'
 import Automations from './views/Automations'
 import AutomationEditor from './views/AutomationEditor'
 import AutomationRunDetail from './views/AutomationRunDetail'
+import RunReviews from './views/RunReviews'
+import WorkflowApprovals from './views/WorkflowApprovals'
+import SharedPosts from './views/SharedPosts'
+import FeedDigest from './views/FeedDigest'
 import WorkflowEditor from './views/WorkflowEditor'
 import Profiles from './views/Profiles'
 import ProfileEditor from './views/ProfileEditor'
@@ -212,10 +216,16 @@ function PageTitle({ titles }) {
 export default function App() {
   const { envelope } = useContributions()
   const extensionRoutes = buildExtensionRoutes(envelope.routes)
+  const location = useLocation()
+  const inSettings = /^\/settings(?:\/|$)/.test(location.pathname)
+  const previous = React.useRef('/')
+  useEffect(() => {
+    if (!inSettings) previous.current = location.pathname + location.search + location.hash
+  }, [inSettings, location])
 
   return (
     <div className="flex h-screen overflow-hidden">
-      <Sidebar />
+      {!inSettings && <Sidebar />}
       <PageTitle titles={envelope.page_titles} />
       <CommandPalette />
       <main className="flex-1 flex flex-col overflow-hidden">
@@ -229,6 +239,11 @@ export default function App() {
           <Route path="/automations/:id/edit" element={<AutomationEditor />} />
           <Route path="/automations/:id/graph" element={<WorkflowEditor />} />
           <Route path="/automations/runs/:runId" element={<AutomationRunDetail />} />
+          <Route path="/automations/reviews" element={<RunReviews />} />
+          <Route path="/automations/approvals" element={<WorkflowApprovals />} />
+          <Route path="/automations/approvals/:approvalId" element={<WorkflowApprovals />} />
+          <Route path="/automations/shared-posts" element={<SharedPosts />} />
+          <Route path="/automations/feeds/:sourceId/digests/:digestId" element={<FeedDigest />} />
           <Route path="/jobs" element={<Jobs />} />
           <Route path="/notifications" element={<Notifications />} />
           <Route path="/remote-adb" element={<RemoteADB />} />
@@ -245,8 +260,7 @@ export default function App() {
           <Route path="/profiles/:id/edit" element={<ProfileEditor />} />
           <Route path="/extensions" element={<Extensions />} />
           <Route path="/agent-plugins" element={<AgentPlugins />} />
-          <Route path="/settings" element={<SettingsView />} />
-          <Route path="/settings/:tab" element={<SettingsView />} />
+          <Route path="/settings/:tab?" element={<SettingsView backTo={previous.current} />} />
           <Route path="/backups" element={<Backups />} />
           {extensionRoutes}
         </Routes>

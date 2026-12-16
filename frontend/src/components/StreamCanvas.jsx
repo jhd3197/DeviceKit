@@ -109,7 +109,7 @@ export default function StreamCanvas({
       {/* Stream canvas (primary) */}
       <canvas
         ref={canvasRef}
-        className={`w-full h-full object-cover cursor-crosshair ${isStreaming ? '' : 'hidden'}`}
+        className={`w-full h-full object-contain cursor-crosshair ${isStreaming ? '' : 'hidden'}`}
         onMouseDown={handleMouseDown}
         onMouseMove={onMouseMove}
         onMouseUp={onMouseUp}
@@ -123,7 +123,7 @@ export default function StreamCanvas({
           ref={fallbackImgRef}
           src={`${api.screenshotUrl(deviceId)}?t=${screenTs}`}
           alt="Device screen"
-          className={`w-full h-full object-cover cursor-crosshair ${screenLoaded ? '' : 'invisible'}`}
+          className={`w-full h-full object-contain cursor-crosshair ${screenLoaded ? '' : 'invisible'}`}
           onMouseDown={handleMouseDown}
           onMouseMove={onMouseMove}
           onMouseUp={onMouseUp}

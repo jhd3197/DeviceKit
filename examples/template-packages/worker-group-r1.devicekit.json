@@ -1,0 +1,37 @@
+{
+  "format": "devicekit-template/2",
+  "slug": "worker-group",
+  "release": 1,
+  "recipe": {
+    "name": "Worker group",
+    "inputs": {},
+    "steps": [],
+    "graph": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "s1",
+          "type": "call-flow",
+          "config": {
+            "flowId": "child-1"
+          },
+          "position": {
+            "x": 0,
+            "y": 80
+          }
+        }
+      ],
+      "edges": [],
+      "meta": {}
+    },
+    "children": {
+      "child-1": {
+        "slug": "worker-check",
+        "release": 1,
+        "sha256": "555bc55cf3b514005104f97c2b5adb558e1f62402ffbc77a3e49eee8567da320"
+      }
+    }
+  },
+  "checks": {},
+  "requires": {}
+}

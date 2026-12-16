@@ -32,6 +32,9 @@ DeviceKit extensions on top of the reference:
 import logging
 import random
 import threading
+from devicekit.services.workflow_screen import ScreenStopped
+from devicekit.services.run_outcomes import RunOutcome
+from devicekit.services import run_limits
 import time
 
 from devicekit.workflow.doc import (
@@ -53,7 +56,7 @@ class WorkflowEngine:
 
     def __init__(self, client, doc, device_id=None, trigger=None, cancel_event=None,
                  on_event=None, on_node_update=None, run_id=None, depth=0,
-                 call_stack=None):
+                 call_stack=None, children=None, executor_resolver=None):
         self.client = client
         self.doc = doc
         self.device_id = device_id
@@ -65,6 +68,8 @@ class WorkflowEngine:
         self.depth = depth
         #: Automation ids currently on the call-flow stack (cross-automation cycle guard).
         self.call_stack = list(call_stack or [])
+        self.children = children
+        self.executor_resolver = executor_resolver or resolve_executor
 
         self.vars = {}
         self.steps = {}          # id + slug → step value (tramo `steps` map)
@@ -72,11 +77,33 @@ class WorkflowEngine:
         self.errored = set()
         self.skipped = {}        # id → reason
         self.records = {}        # id → per-node record dict (run persistence shape)
+        self.approval_boundary = None
+        self.start_index = 0
         _, self.id_to_slug = build_step_slug_map(doc)
+
+    def restore_prefix(self, count, records, state):
+        """Resume the topological walk with the port values the completed nodes actually emitted."""
+        self.start_index = count
+        self.records = {r["node_id"]:dict(r) for r in records}
+        self.node_results = state["ports"]
+        self.skipped, self.errored, self.vars = state["skipped"], set(state["errored"]), state["vars"]
+        for key,value in self.node_results.items():
+            self._record_step_value(key,value)
 
     # ------------------------------------------------------------------
     # Events
     # ------------------------------------------------------------------
+    def child_automation(self, child_id):
+        current = self.client.get_automation(child_id)
+        if self.children is None:
+            return current  # Standalone engines have no durable queue snapshot.
+        from devicekit.services.workflow_dependencies import check_binding
+        pinned = self.children.get(child_id)
+        if pinned is None:
+            raise ScreenStopped("The child workflow is missing from this run's snapshot.")
+        check_binding(pinned, current)
+        return pinned
+
     def _emit(self, event):
         if self.on_event:
             try:
@@ -111,7 +138,7 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
     # Run
     # ------------------------------------------------------------------
-    def run(self):
+    def run(self, *, stop_after=None):
         if self.doc.get("version") != SPEC_VERSION:
             err = (f"Workflow spec version {self.doc.get('version')!r} is not supported "
                    f"(expects {SPEC_VERSION}).")
@@ -126,14 +153,23 @@ class WorkflowEngine:
 
         topo = topo_sort(self.doc)
         order = topo["order"]
+        if stop_after is not None:
+            if stop_after not in order:
+                raise ValueError("Choose an existing step for the sample replay.")
+            order = order[:order.index(stop_after) + 1]
         self._emit({"type": "run-start", "runId": self.run_id, "nodeOrder": order})
 
         nodes_by_id = {n["id"]: n for n in self.doc.get("nodes", [])}
         aborted_by = None
         cancelled = False
 
-        for node_id in order:
+        for index, node_id in enumerate(order[self.start_index:], self.start_index):
             node = nodes_by_id[node_id]
+            if self.approval_boundary:
+                gate_index, gate_id, _ = self.approval_boundary
+                if index > gate_index and gate_id not in self.node_results:
+                    self._skip(node, "Approval node was not reached")
+                    continue
             if self.cancel_event.is_set():
                 cancelled = True
                 self._skip(node, "run cancelled")
@@ -143,6 +179,13 @@ class WorkflowEngine:
                 continue
             try:
                 self._execute_node(node)
+            except RunOutcome as outcome:
+                for pending in order[index + 1:]:
+                    self._skip(nodes_by_id[pending], f"{outcome.status} at '{node_id}'")
+                self._emit({"type": "run-end", "runId": self.run_id,
+                            "ok": outcome.status == "skipped", "status": outcome.status,
+                            "code": outcome.code})
+                raise
             except WorkflowAborted:
                 aborted_by = self.id_to_slug.get(node_id, node_id)
 
@@ -219,7 +262,7 @@ class WorkflowEngine:
 
     def _execute_node(self, node):
         node_id = node["id"]
-        executor = resolve_executor(self, node)
+        executor = self.executor_resolver(self, node)
         if executor is None:
             self._skip(node, f"No executor for node type '{node.get('type')}'")
             return
@@ -239,9 +282,13 @@ class WorkflowEngine:
 
         # Gather inputs along edges — the branch gate lives here.
         inputs = {}
-        for edge in edges:
+        for index, edge in enumerate(edges):
             from_port = edge.get("sourceHandle") or "out"
             to_port = edge.get("targetHandle") or "in"
+            if node["type"] == "merge":
+                # The editor wires all branches into a single visible input. Merge
+                # consumes each edge in order, including a missing branch value.
+                to_port = f"edge_{index}"
             source = edge.get("source")
             if source in self.skipped:
                 if run_after == "on-success":
@@ -271,16 +318,27 @@ class WorkflowEngine:
 
         self._record(node, status="running")
         self._emit({"type": "node-start", "runId": self.run_id, "nodeId": node_id})
+        if self.approval_boundary and node_id == self.approval_boundary[1]:
+            run_limits.consume("attempts")
+            value = self.approval_boundary[2](node,inputs)
+            self.node_results[node_id] = value
+            self._record_step_value(node_id,value)
+            self._record(node,status="completed",attempts=1,output="Rehearsed operator approval")
+            self._emit({"type":"node-success","runId":self.run_id,"nodeId":node_id,"output":value,"durationMs":0})
+            return
         start = time.time()
 
         retry = node.get("retry") or {}
-        max_attempts = 1 + max(0, int(retry.get("count") or 0))
+        max_attempts = 1 + run_limits.retry_count(max(0, int(retry.get("count") or 0)))
         last_error = ""
+        evidence = None
         for attempt in range(1, max_attempts + 1):
             if self.cancel_event.is_set():
                 break
             try:
+                run_limits.consume("attempts")
                 result = executor(self, node, inputs)
+                run_limits.check_deadline()
                 normalized = _normalize_result(result)
                 self.node_results[node_id] = normalized
                 self._record_step_value(node_id, normalized)
@@ -291,10 +349,21 @@ class WorkflowEngine:
                             "nodeId": node_id, "output": normalized,
                             "durationMs": duration_ms})
                 return
+            except RunOutcome as outcome:
+                self._record(node, status=outcome.status, output=str(outcome), attempts=attempt,
+                             duration_ms=int((time.time() - start) * 1000))
+                self._emit({"type": "node-skip", "runId": self.run_id,
+                            "nodeId": node_id, "reason": str(outcome), "status": outcome.status})
+                raise
+            except ScreenStopped as exc:
+                self._record(node, status="failed", error=str(exc))
+                raise
             except WorkflowAborted:
                 raise
             except Exception as e:
                 last_error = str(e) or type(e).__name__
+                from devicekit.services.screen_actions import ScreenCheckFailed
+                evidence = e.evidence if isinstance(e, ScreenCheckFailed) else None
                 if attempt < max_attempts and not self.cancel_event.is_set():
                     delay_ms = _compute_backoff(retry, attempt)
                     self._emit({"type": "node-log", "runId": self.run_id,
@@ -307,8 +376,10 @@ class WorkflowEngine:
         duration_ms = int((time.time() - start) * 1000)
         self.errored.add(node_id)
         self.skipped[node_id] = f"error: {last_error}"
+        details = {"screen_evidence": evidence, "check_id": evidence["check_id"],
+                   "revision": evidence["revision"]} if evidence else {}
         self._record(node, status="failed", error=last_error,
-                     duration_ms=duration_ms, attempts=max_attempts)
+                     duration_ms=duration_ms, attempts=max_attempts, **details)
         self._emit({"type": "node-error", "runId": self.run_id, "nodeId": node_id,
                     "error": last_error, "durationMs": duration_ms})
         logger.warning("Workflow node %s failed after %d attempt(s): %s",

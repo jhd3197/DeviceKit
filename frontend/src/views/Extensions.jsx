@@ -181,8 +181,8 @@ export default function Extensions() {
   const doInstall = async (body, label) => {
     setBusy(true)
     try {
-      await api.installExtension(body)
-      showToast(`Installed ${label}.`)
+      const ext = await api.installExtension(body)
+      showToast(ext.driver_releases?.pending ? 'Driver update ready for the next host restart.' : `Installed ${label}.`)
       setDetail(null)
       setUrlDialog(false)
       await afterMutation()
@@ -197,7 +197,7 @@ export default function Extensions() {
     setBusy(true)
     try {
       const ext = await api.installExtensionUpload(file, true)
-      showToast(`Installed ${ext.display_name || ext.slug}.`)
+      showToast(ext.driver_releases?.pending ? 'Driver update ready for the next host restart.' : `Installed ${ext.display_name || ext.slug}.`)
       await afterMutation()
     } catch (e) {
       showToast(e.message, false)
@@ -222,8 +222,20 @@ export default function Extensions() {
   const doUpdate = async (slug) => {
     setBusy(true)
     try {
-      await api.updateExtension(slug)
-      showToast(`Updated ${slug}.`)
+      const ext = await api.updateExtension(slug)
+      showToast(ext.driver_releases?.pending ? 'Driver update ready for the next host restart.' : `Driver ${slug} is current.`)
+      await afterMutation()
+    } catch (e) {
+      showToast(e.message, false)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const selectBuild = async (ext, action, digest) => {
+    setBusy(true)
+    try {
+      await api.selectDriverBuild(ext, action, digest)
       await afterMutation()
     } catch (e) {
       showToast(e.message, false)
@@ -349,6 +361,7 @@ export default function Extensions() {
             busy={busy}
             onToggle={toggleEnabled}
             onUpdate={doUpdate}
+            onBuild={selectBuild}
             onConfigure={setConfigFor}
             onUninstall={setUninstallFor}
           />
@@ -719,7 +732,7 @@ function UrlInstallDialog({ busy, onClose, onInstall }) {
   )
 }
 
-function InstalledTab({ installed, updates, busy, onToggle, onUpdate, onConfigure, onUninstall }) {
+function InstalledTab({ installed, updates, busy, onToggle, onUpdate, onBuild, onConfigure, onUninstall }) {
   if (installed.length === 0) {
     return (
       <div className="bg-card border border-main rounded-lg p-8 text-center text-zinc-500 text-sm max-w-3xl">
@@ -757,6 +770,21 @@ function InstalledTab({ installed, updates, busy, onToggle, onUpdate, onConfigur
               <p className="text-[10px] mono text-zinc-500 mt-0.5">
                 {ext.slug} · v{ext.version} · {ext.source || 'local'}
               </p>
+              {ext.driver_releases?.pending ? (
+                <p className="text-xs text-zinc-300 mt-1">v{ext.driver_releases.pending.version} starts after a host restart.{' '}
+                  <button disabled={busy} className="underline" onClick={() => onBuild(ext, 'cancel', ext.driver_releases.pending.sha256)}>Cancel change</button>
+                </p>
+              ) : ext.driver_releases?.previous && (
+                <button disabled={busy} className="text-xs text-zinc-300 underline mt-1"
+                  onClick={() => onBuild(ext, 'rollback', ext.driver_releases.previous.sha256)}>
+                  Restore v{ext.driver_releases.previous.version} on restart
+                </button>
+              )}
+              {ext.driver_releases?.error && <p className="text-xs text-red-400 mt-1">{ext.driver_releases.error}</p>}
+              {ext.driver_releases?.deferred && <button disabled={busy} className="text-xs underline mt-1"
+                onClick={() => onBuild(ext, 'retry', ext.driver_releases.deferred.sha256)}>
+                Schedule v{ext.driver_releases.deferred.version} again
+              </button>}
               {ext.status === 'error' && ext.error && (
                 <p className="text-[10px] text-red-400 mt-1 line-clamp-2">{ext.error}</p>
               )}

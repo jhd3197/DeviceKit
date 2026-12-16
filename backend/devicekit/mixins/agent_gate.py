@@ -27,6 +27,7 @@ import threading
 
 from devicekit.db import session_scope
 from devicekit.models import AgentAuditLog
+from devicekit.services.workflow_screen import external_screen
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +151,8 @@ class AgentGateMixin:
     def _execute_and_audit(self, device_id, tool_name, args, meta, source, mode,
                            decision, approver, real_fn):
         try:
-            result = real_fn(**args)
+            with external_screen(self, device_id):
+                result = real_fn(**args)
             result_str = "" if result is None else str(result)
             self._audit(device_id, tool_name, args, meta, source, mode, decision=decision,
                         approver=approver, result=result_str, error=None)

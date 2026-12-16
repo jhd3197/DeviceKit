@@ -1,5 +1,8 @@
 """Scheduler: idempotent ensure that preserves the clock across a restart, due/fire, the
 tick loop, and owner-scoped pause/resume (plan 05)."""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from devicekit.jobs import registry
@@ -75,3 +78,48 @@ def test_owner_pause_resume(fresh_db):
     assert ScheduledJobService.due() == []
     ScheduledJobService.set_enabled_for_owner("extension", "ext-a", True)
     assert len(ScheduledJobService.due()) == 2
+
+
+def test_concurrent_ticks_consume_one_due_time(fresh_db):
+    sch = ScheduledJobService.ensure("same occurrence", "tick", interval_seconds=3600)
+    QueueBusService.ensure_queue(GROUP_SLUG, QUEUE_SLUG)
+    barrier = Barrier(2)
+
+    def dispatch():
+        barrier.wait(timeout=10)
+        return ScheduledJobService.fire(sch["id"], require_due=True)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(dispatch) for _ in range(2)]
+        published = [job for future in futures if (job := future.result())]
+    assert len(published) == 1
+    assert published[0]["scheduled_job_id"] == sch["id"]
+    assert ScheduledJobService.get(sch["id"])["last_job_id"] == published[0]["id"]
+    assert len(QueueBusService.receive(GROUP_SLUG, QUEUE_SLUG, max_messages=10)) == 1
+
+
+def test_interrupted_publish_leaves_occurrence_due(fresh_db, monkeypatch):
+    from devicekit.db import session_scope
+    from devicekit.jobs.models import Job, ScheduledJob
+    from devicekit.queue_bus.models import QueueMessage
+
+    sch = ScheduledJobService.ensure("interrupted", "tick", interval_seconds=3600)
+
+    def fail_after_enqueue(*_):
+        raise RuntimeError("interrupted before schedule advance")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ScheduledJob, "compute_next_run", fail_after_enqueue)
+        assert JobScheduler().tick() == 0
+    with session_scope() as session:
+        assert session.query(Job).count() == session.query(QueueMessage).count() == 0
+    assert ScheduledJobService.due()[0]["next_run_at"] == sch["next_run_at"]
+    assert JobScheduler().tick() == 1
+
+
+def test_disabled_after_due_scan_still_allows_explicit_run(fresh_db):
+    sch = ScheduledJobService.ensure("just disabled", "tick", interval_seconds=3600)
+    assert ScheduledJobService.due()
+    ScheduledJobService.set_enabled(sch["id"], False)
+    assert ScheduledJobService.fire(sch["id"], require_due=True) is None
+    assert ScheduledJobService.run_now(sch["id"])["scheduled_job_id"] == sch["id"]

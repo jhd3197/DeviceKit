@@ -10,7 +10,7 @@
 // URL never needs to be browser-reachable) and, when the hub answers, feeds its key-scoped
 // `/v1/models` list into the model pickers so users choose from what their key allows.
 import React, { useCallback, useEffect, useState } from 'react'
-import { Sparkles, Check, RefreshCw, ExternalLink } from 'lucide-react'
+import { Sparkles, RefreshCw, ExternalLink } from 'lucide-react'
 import { Pane, Field, TextInput, Select, SaveBar } from './fields'
 import { usePaneForm } from './usePaneForm'
 import { api } from '../../api'
@@ -19,7 +19,7 @@ const KEYS = ['ai.default_model', 'ai.model_overrides', 'ai.backend', 'ai.hub.ur
 
 // Model id used across every AI feature unless overridden below.
 const FEATURES = [
-  { key: 'generation', label: 'Automation generation', help: 'NL → automation steps.' },
+  { key: 'generation', label: 'Automation generation', help: 'Turn instructions into automation steps.' },
   { key: 'self_heal', label: 'Self-heal', help: 'Repairing a failed step mid-run.' },
   { key: 'analysis', label: 'Failure analysis', help: 'Explaining debug bundles.' },
 ]
@@ -46,87 +46,30 @@ function ModelInput({ id, value, onChange, placeholder, hubModels }) {
   return <TextInput id={id} value={value} onChange={(v) => onChange(v || null)} placeholder={placeholder} />
 }
 
-function SecretInput({ label, envHint, present, placeholder, onSave, onClear }) {
-  const [draft, setDraft] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [saved, setSaved] = useState(false)
-
-  const commit = async (value) => {
-    setSaving(true)
-    try {
-      await onSave(value)
-      setDraft('')
-      setSaved(true)
-      setTimeout(() => setSaved(false), 1500)
-    } finally {
-      setSaving(false)
-    }
-  }
-
+// Undefined keeps the stored key. Only an explicit Remove queues a clear.
+function SecretInput({ label, id, present, value, onChange, disabled }) {
+  const [editing, setEditing] = useState(false)
+  const removing = value === ''
+  const cancel = () => { onChange(undefined); setEditing(false) }
   return (
-    <div className="flex items-center gap-2">
-      <div className="flex-1">
-        <div className="flex items-center gap-2">
-          <span className="text-sm text-zinc-200">{label}</span>
-          {present ? (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-              set
-            </span>
-          ) : (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-500">not set</span>
-          )}
-          {envHint && <span className="text-[10px] font-mono text-zinc-600">{envHint}</span>}
-        </div>
-        <input
-          type="password"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder={present ? '•••••••• (leave blank to keep)' : placeholder}
-          className="mt-1 w-full bg-body border border-alt rounded-md px-3 py-2 text-sm text-zinc-200 font-mono placeholder:text-zinc-600 focus:outline-none focus:border-accent"
-        />
-      </div>
-      <div className="flex flex-col gap-1 pt-6">
-        <button
-          type="button"
-          disabled={!draft || saving}
-          onClick={() => commit(draft)}
-          className="text-xs bg-white text-black font-semibold px-3 py-1.5 rounded-md disabled:opacity-40"
-        >
-          {saved ? <Check className="w-3.5 h-3.5" /> : 'Save'}
-        </button>
-        {present && onClear && (
-          <button type="button" onClick={() => commit('')} className="text-xs text-red-400 hover:text-red-300 px-3">
-            Clear
-          </button>
+    <Field label={label} htmlFor={id} help={removing ? 'Will be removed on save' : present ? 'Key configured' : 'No key configured'}>
+      <div className="flex gap-2 items-center w-full justify-end">
+        {editing && !removing && (
+          <input id={id} type="password" autoComplete="new-password" value={value || ''}
+            placeholder="Paste key" aria-label={label} disabled={disabled}
+            onChange={e => onChange(e.target.value.trim() || undefined)}
+            className="flex-1 min-w-0 bg-body border border-alt rounded-md px-3 py-2 text-sm" />
+        )}
+        {editing || removing ? (
+          <button className="settings-button" disabled={disabled} onClick={cancel}>{removing ? 'Undo' : 'Cancel'}</button>
+        ) : (
+          <>
+            {present && <button className="settings-button text-err" disabled={disabled} onClick={() => onChange('')}>Remove</button>}
+            <button className="settings-button" disabled={disabled} onClick={() => setEditing(true)}>{present ? 'Change' : 'Set key'}</button>
+          </>
         )}
       </div>
-    </div>
-  )
-}
-
-function ProviderKeys({ settings, save }) {
-  const present = settings?.['ai.provider_keys'] || {}
-  return (
-    <div className="space-y-4">
-      <div>
-        <h3 className="text-sm font-semibold text-zinc-200">Provider keys</h3>
-        <p className="text-xs text-zinc-500 mt-0.5">
-          Stored server-side and applied to the environment immediately — no <span className="font-mono">.env</span> edit
-          or restart. Keys are never shown back.
-        </p>
-      </div>
-      {PROVIDERS.map((p) => (
-        <SecretInput
-          key={p.env}
-          label={p.name}
-          envHint={p.env}
-          present={!!present[p.env]}
-          placeholder="Paste API key"
-          onSave={(value) => save({ 'ai.provider_keys': { [p.env]: value } })}
-          onClear
-        />
-      ))}
-    </div>
+    </Field>
   )
 }
 
@@ -134,7 +77,7 @@ function ProviderKeys({ settings, save }) {
 function HubStatus({ health, probing, onProbe }) {
   const url = health?.url || 'http://localhost:1984'
   return (
-    <div className="rounded-md border border-alt bg-zinc-900/60 p-3 space-y-2">
+    <div className="rounded-md border border-alt bg-card p-3 space-y-2">
       <div className="flex items-center gap-2">
         {probing ? (
           <span className="w-2 h-2 rounded-full bg-zinc-500 animate-pulse" />
@@ -191,7 +134,22 @@ function HubStatus({ health, probing, onProbe }) {
 
 export default function AiSettings({ settings, save, register }) {
   const reg = register || (() => ({}))
-  const f = usePaneForm(settings, KEYS, save)
+  const [secrets, setSecrets] = useState({})
+  const [resetId, setResetId] = useState(0)
+  const hasSecretEdits = Object.keys(secrets).length > 0
+  const setSecret = (name, value) => setSecrets(previous => {
+    const next = { ...previous }
+    if (value === undefined) delete next[name]
+    else next[name] = value
+    return next
+  })
+  const resetSecrets = () => { setSecrets({}); setResetId(n => n + 1) }
+  const f = usePaneForm(settings, KEYS, async patch => {
+    if ('ai.hub.key' in secrets) patch['ai.hub.key'] = secrets['ai.hub.key']
+    else if (hasSecretEdits) patch['ai.provider_keys'] = secrets
+    await save(patch)
+    resetSecrets()
+  })
   const overrides = f.draft['ai.model_overrides'] || {}
   const setOverride = (feature, value) =>
     f.set('ai.model_overrides', { ...overrides, [feature]: value })
@@ -213,26 +171,29 @@ export default function AiSettings({ settings, save, register }) {
     }
   }, [])
 
-  // Probe automatically whenever the hub backend is selected (or its config was saved).
+  // The health endpoint tests the saved configuration, never the draft.
+  const canProbe = backend === 'hub' && settings['ai.backend'] === 'hub' &&
+    f.draft['ai.hub.url'] === settings['ai.hub.url'] && !hasSecretEdits
   useEffect(() => {
-    if (backend === 'hub') probe()
-  }, [backend, settings?.['ai.hub.url'], hubKeySet, probe])
+    if (canProbe) probe()
+  }, [canProbe, settings, probe])
 
-  const hubModels = backend === 'hub' && settings?.['ai.backend'] === 'hub' ? health?.models : null
+  const hubModels = canProbe ? health?.models : null
 
   return (
     <Pane
-      title="AI"
-      description="Prompture model configuration. These replace what used to live only in .env."
+      title="AI models"
+      description="Choose a provider and set the models used for automation and troubleshooting."
     >
       <Field
         label="Backend"
-        help="Direct uses provider keys stored here. Prompture Hub routes every AI call through a self-hosted gateway holding the real keys — DeviceKit only stores one scoped hub key."
+        help="Connect directly with provider keys or route requests through Prompture Hub."
         htmlFor="ai-backend"
         register={reg('ai-backend')}
       >
         <Select
           id="ai-backend"
+          disabled={hasSecretEdits || f.saving}
           value={backend}
           onChange={(v) => f.set('ai.backend', v)}
           options={[
@@ -242,6 +203,7 @@ export default function AiSettings({ settings, save, register }) {
         />
       </Field>
 
+      {hasSecretEdits && <p className="text-secondary text-sm">Save or discard key changes before switching backends.</p>}
       {backend === 'hub' && (
         <>
           <Field
@@ -257,15 +219,10 @@ export default function AiSettings({ settings, save, register }) {
               placeholder="http://localhost:1984"
             />
           </Field>
-          <HubStatus health={health} probing={probing} onProbe={probe} />
-          <SecretInput
-            label="Hub key"
-            envHint="ph_…"
-            present={hubKeySet}
-            placeholder="Paste hub key (ph_…)"
-            onSave={(value) => save({ 'ai.hub.key': value })}
-            onClear
-          />
+          {canProbe ? <HubStatus health={health} probing={probing} onProbe={probe} /> :
+            <p className="text-secondary text-sm">Save to check the hub connection and load models.</p>}
+          <SecretInput key={resetId} label="Hub key" id="hub-key" present={hubKeySet}
+            value={secrets['ai.hub.key']} onChange={value => setSecret('ai.hub.key', value)} disabled={f.saving} />
         </>
       )}
 
@@ -308,14 +265,20 @@ export default function AiSettings({ settings, save, register }) {
         </div>
       </div>
 
-      {f.error && <p className="text-xs text-red-400">{f.error}</p>}
-      <SaveBar dirty={f.dirty} saving={f.saving} savedAt={f.savedAt} onSave={f.persist} onReset={f.reset} />
-
       {backend === 'direct' && (
-        <div className="pt-6 border-t border-main" {...reg('ai-provider-keys')}>
-          <ProviderKeys settings={settings} save={save} />
-        </div>
+        <section {...reg('ai-provider-keys')}>
+          <h3 className="font-semibold text-strong">Provider keys</h3>
+          <p className="text-secondary text-[13px] mt-1 mb-3">Keys are stored on the server. Saved keys stay hidden.</p>
+          <div className="settings-group" key={resetId}>
+            {PROVIDERS.map(({name, env}) => (
+              <SecretInput key={env} id={env} label={name} present={!!settings['ai.provider_keys']?.[env]}
+                value={secrets[env]} onChange={value => setSecret(env, value)} disabled={f.saving} />
+            ))}
+          </div>
+        </section>
       )}
+      <SaveBar error={f.error} dirty={f.dirty || hasSecretEdits} saving={f.saving} savedAt={f.savedAt}
+        onSave={f.persist} onReset={() => { f.reset(); resetSecrets() }} />
     </Pane>
   )
 }

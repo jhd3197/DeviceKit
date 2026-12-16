@@ -104,6 +104,8 @@ def _exec_for_each(engine, node, inputs):
                                      f"bound of {max_items} (raise maxItems if intended)."}}
 
     mode = str(config.get("mode") or "map")
+    from devicekit.services import run_limits
+    run_limits.consume("items", len(items))
     body = _normalize_body(str(config.get("body") or "item"))
     var_name = str(config.get("varName") or "").strip()
     if mode == "reduce-into-var":
@@ -114,6 +116,7 @@ def _exec_for_each(engine, node, inputs):
 
     collected = []
     for index, item in enumerate(items):
+        run_limits.check_deadline()
         if engine.cancel_event.is_set():
             break
         value = safe_eval(body, engine.expr_env(inputs, node,
@@ -152,7 +155,7 @@ def _exec_call_flow(engine, node, inputs):
     if engine.depth + 1 >= MAX_CALL_DEPTH:
         return {"error": {"message": f"call-flow: max sub-flow depth "
                                      f"({MAX_CALL_DEPTH}) exceeded"}}
-    automation = client.get_automation(flow_id)
+    automation = engine.child_automation(flow_id)
     if not automation:
         return {"error": {"message": f"call-flow: automation '{flow_id}' not found"}}
     sub_doc = automation.get("graph")
@@ -170,7 +173,8 @@ def _exec_call_flow(engine, node, inputs):
     else:
         parsed_inputs = raw_inputs if raw_inputs is not None else {}
 
-    device_id = config.get("device_id") or engine.device_id
+    from devicekit.services.workflow_screen import child_binding, child_target
+    device_id = child_target(automation, config.get("device_id") or engine.device_id)
     sub_engine = WorkflowEngine(
         client, sub_doc,
         device_id=device_id,
@@ -179,9 +183,10 @@ def _exec_call_flow(engine, node, inputs):
         on_event=engine.on_event,
         run_id=f"{engine.run_id}:{flow_id}" if engine.run_id else flow_id,
         depth=engine.depth + 1,
-        call_stack=engine.call_stack + [flow_id],
+        call_stack=engine.call_stack + [flow_id], children=engine.children,
     )
-    result = sub_engine.run()
+    with child_binding(automation):
+        result = sub_engine.run()
     if result["status"] != "completed":
         return {"error": {"message": f"sub-flow '{automation.get('name', flow_id)}' "
                                      f"{result['status']}: {result['error'] or 'unknown error'}"}}

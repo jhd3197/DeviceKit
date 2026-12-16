@@ -7,17 +7,26 @@
 // navigates each route and screenshots it.
 import * as D from './data'
 
+const settings = {
+  'general.instance_name': 'DeviceKit', 'general.default_device_timeout': 30,
+  'appearance.theme': 'dark', 'appearance.accent': '#6d7cff',
+  'appearance.brand_name': '', 'appearance.logo': '',
+  'streaming.default_fps': 10, 'streaming.default_quality': 50, 'streaming.recording_retention_days': 14,
+  'bundles.retention_days': 30, 'bundles.share_token_lifetime_minutes': 1440,
+  'ai.backend': 'direct', 'ai.hub.url': 'http://localhost:1984', 'ai.provider_keys': {},
+}
+
 // ---- response dispatch ------------------------------------------------------
 
 // Ordered rules: first match wins. `re` runs against the pathname; groups are
 // passed to the handler. Query string is available as `search`.
 const RULES = [
   // auth / boot — solo mode so AuthGate passes straight through
-  [/^\/auth\/session$/, () => ({ authenticated: true, login_required: false, has_users: false, principal: { username: 'juan', role: 'admin' } })],
+  [/^\/auth\/session$/, () => ({ authenticated: true, login_required: false, has_users: false, principal: { username: 'juan', role: 'admin', is_admin: true } })],
   [/^\/auth\/permissions\/schema$/, () => ({ schema: {} })],
   [/^\/config$/, () => ({ brand: null, features: {} })],
-  [/^\/settings$/, () => ({ settings: { theme: 'dark', accent: 'indigo' } })],
-  [/^\/health$/, () => ({ status: 'ok' })],
+  [/^\/settings$/, () => ({ settings })],
+  [/^\/health$/, () => ({ status: 'ok', version: '1.1.0-demo' })],
   [/^\/ai\/hub\/health$/, () => ({ ok: true, providers: ['anthropic', 'openai', 'ollama'] })],
 
   // dashboard / fleet
@@ -107,7 +116,7 @@ const RULES = [
   [/^\/extensions\/registry$/, () => D.EXTENSION_REGISTRY],
   [/^\/extensions\/updates$/, () => ({ updates: [] })],
   [/^\/extensions\/manifest-spec$/, () => ({ spec: {} })],
-  [/^\/extensions\/sdk-version$/, () => ({ version: '1.0.0' })],
+  [/^\/extensions\/sdk-version$/, () => ({ sdk_version: '1.0.0' })],
   [/^\/extensions$/, () => D.EXTENSIONS],
   [/^\/agent-plugins$/, () => ({ plugins: [] })],
 
@@ -158,6 +167,16 @@ window.fetch = async (input, init = {}) => {
   if (!isApi) return realFetch(input, init)
 
   const method = (init.method || 'GET').toUpperCase()
+  if (path === '/settings' && method === 'PUT') {
+    const patch = JSON.parse(init.body)
+    if ('ai.hub.key' in patch) patch['ai.hub.key'] = Boolean(patch['ai.hub.key'])
+    if ('ai.provider_keys' in patch) {
+      const keys = { ...settings['ai.provider_keys'] }
+      for (const [name, value] of Object.entries(patch['ai.provider_keys'])) keys[name] = Boolean(value)
+      patch['ai.provider_keys'] = keys
+    }
+    Object.assign(settings, patch)
+  }
   const search = url.includes('?') ? url.slice(url.indexOf('?') + 1) : ''
   const body = dispatch(method, path, search)
   return new Response(JSON.stringify(body ?? {}), {

@@ -16,6 +16,9 @@ import shutil
 import sqlite3
 import tarfile
 import tempfile
+from pathlib import Path
+
+from devicekit.backup.verify import archive_members, verify_backup
 
 from devicekit.models.backup import (
     DRILL_PASSED, DRILL_FAILED, DRILL_SKIPPED_NO_SPACE)
@@ -53,6 +56,8 @@ def _probe_restore(scratch_dir):
     try:
         con = sqlite3.connect(db_path)
         try:
+            if con.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("SQLite consistency check failed.")
             tables = con.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
         finally:
@@ -67,7 +72,7 @@ def _probe_restore(scratch_dir):
     return True, detail
 
 
-def run_drill(tar_path, scratch_root=None, required_free_bytes=None):
+def run_drill(tar_path, scratch_root=None, required_free_bytes=None, *, manifest_path=None, migrate_copy=None):
     """Restore ``tar_path`` into a throwaway scratch dir and probe-verify it.
 
     ``required_free_bytes`` overrides the free-space threshold (used by tests); otherwise it is
@@ -77,7 +82,11 @@ def run_drill(tar_path, scratch_root=None, required_free_bytes=None):
     if not os.path.exists(tar_path):
         return {"status": DRILL_FAILED, "detail": {"error": "backup tarball missing"}}
 
-    size = os.path.getsize(tar_path)
+    try:
+        with tarfile.open(tar_path, "r:gz") as tar:
+            size = sum(m.size for m in archive_members(tar).values())
+    except (tarfile.TarError, ValueError, OSError) as exc:
+        return {"status": DRILL_FAILED, "detail": {"error": str(exc)}}
     scratch_root = scratch_root or tempfile.gettempdir()
     need = required_free_bytes if required_free_bytes is not None else size * FREE_SPACE_FACTOR
 
@@ -95,11 +104,25 @@ def run_drill(tar_path, scratch_root=None, required_free_bytes=None):
     scratch = tempfile.mkdtemp(prefix="dk-drill-", dir=scratch_root)
     try:
         try:
-            with tarfile.open(tar_path, "r:gz") as tar:
-                tar.extractall(scratch)
+            if manifest_path is not None:
+                verification = verify_backup(tar_path, manifest_path, destination=scratch)
+                if not verification["detail"].get("hashed"):
+                    return {"status": DRILL_FAILED,
+                            "detail": {"error": "Backup verification failed.", "verify": verification}}
+            else:
+                with tarfile.open(tar_path, "r:gz") as tar:
+                    for name, member in archive_members(tar).items():
+                        with tar.extractfile(member) as src, open(os.path.join(scratch, name), "xb") as dst:
+                            shutil.copyfileobj(src, dst)
         except Exception as e:
             return {"status": DRILL_FAILED, "detail": {"error": f"extract failed: {e}"}}
         ok, detail = _probe_restore(scratch)
+        if ok and migrate_copy is not None:
+            try:
+                detail["migration"] = migrate_copy(Path(scratch) / "devicekit.db")
+            except Exception as exc:
+                detail["error"] = f"Scratch migration failed: {exc}"
+                ok = False
         return {"status": DRILL_PASSED if ok else DRILL_FAILED, "detail": detail}
     finally:
         # The scratch DB is ALWAYS dropped — a drill never leaves state behind, never touches live.

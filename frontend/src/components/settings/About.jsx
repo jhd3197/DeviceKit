@@ -5,8 +5,6 @@ import { Pane } from './fields'
 import Logo from '../Logo'
 import { api } from '../../api'
 
-const APP_VERSION = '1.0.0' // mirrors frontend/package.json
-
 function InfoRow({ label, children }) {
   return (
     <div className="flex items-center justify-between py-3 border-b border-main last:border-b-0">
@@ -19,22 +17,30 @@ function InfoRow({ label, children }) {
 export default function About({ settings, register }) {
   const reg = register || (() => ({}))
   const [sdkVersion, setSdkVersion] = useState(null)
+  const [version, setVersion] = useState(null)
+  const [attempt, setAttempt] = useState(0)
   const [health, setHealth] = useState('checking') // checking | ok | down
 
   useEffect(() => {
     let active = true
+    setHealth('checking')
+    setSdkVersion(null)
     api
       .getSdkVersion()
-      .then((r) => active && setSdkVersion(r.sdk_version))
+      .then((r) => active && setSdkVersion(r.sdk_version || 'unavailable'))
       .catch(() => active && setSdkVersion('unavailable'))
     api
-      .getHealth?.()
-      ?.then(() => active && setHealth('ok'))
-      ?.catch(() => active && setHealth('down'))
+      .getHealth()
+      .then(r => {
+        if (!active) return
+        setVersion(r.version)
+        setHealth(r.status === 'ok' ? 'ok' : 'down')
+      })
+      .catch(() => active && setHealth('down'))
     return () => {
       active = false
     }
-  }, [])
+  }, [attempt])
 
   const instanceName = settings?.['general.instance_name'] || 'DeviceKit'
 
@@ -49,7 +55,7 @@ export default function About({ settings, register }) {
       </div>
 
       <div className="rounded-lg border border-main bg-card px-5" {...reg('about-version')}>
-        <InfoRow label="App version">v{APP_VERSION}</InfoRow>
+        <InfoRow label="Host version">{version ? 'v' + version : '—'}</InfoRow>
         <InfoRow label="Extension SDK">
           {sdkVersion == null ? <Loader2 className="w-4 h-4 animate-spin inline" /> : sdkVersion}
         </InfoRow>
@@ -68,11 +74,9 @@ export default function About({ settings, register }) {
         </InfoRow>
       </div>
 
-      <div className="rounded-md border border-main bg-card p-4 text-xs text-zinc-500 leading-relaxed">
-        The Android agent APK is built and installed via the{' '}
-        <span className="font-mono text-zinc-400">build-agent-apk</span> workflow. A registry URL
-        and in-app APK download will appear here once the agent-distribution backend lands.
-      </div>
+      <button className="settings-button" disabled={health === 'checking'} onClick={() => setAttempt(n => n + 1)}>
+        Check connection
+      </button>
     </Pane>
   )
 }

@@ -92,6 +92,11 @@ class Uiautomator2Mixin:
         d = self.get_device(device_id)
         d.click(x, y)
 
+    def count_ui_matches(self, device_id, *, timeout=10, **selector):
+        """Count the exact Android selector after giving a loading screen time to appear."""
+        target = self.get_device(device_id)(**selector)
+        return target.count if target.exists(timeout=timeout) else 0
+
     def exists_by_resource_id(self, resource_id, device_id, timeout=10):
         try:
             d = self.get_device(device_id)

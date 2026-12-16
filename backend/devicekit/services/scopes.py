@@ -130,7 +130,7 @@ def scope_for_request(path, method):
             return "fleet:admin"
         if path.startswith("/devices/") and any(seg in path for seg in _COMMAND_SEGMENTS):
             return "devices:command"
-        if path.startswith("/automations/") and (path.endswith("/run") or path.endswith("/cancel")):
+        if path.startswith("/automations/") and path.endswith(("/run", "/cancel", "/rehearsal")):
             return "automations:run"
         if path.startswith("/extensions"):
             return "extensions:admin"

@@ -1,12 +1,12 @@
 {
   "name": "devicekit-whatsapp",
   "display_name": "WhatsApp Business (Daily Sender)",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "category": "integration",
   "description": "Send a daily WhatsApp message from a phone running WhatsApp Business: fetch the day's post from a JSON feed, open each recipient's chat with the text filled in, tap Send and confirm it left. Version-keyed UI adapters refuse to tap a WhatsApp build they were not taught, a per-day ledger never sends the same post twice (an unconfirmed send is never retried), and a dry-run mode types the message and clears it without sending. Can also post to a WhatsApp Channel the account administers.",
   "author": "Juan Denis",
   "permissions": ["device.control", "adb", "network"],
-  "min_devicekit_version": "1.0.0",
+  "min_devicekit_version": "1.1.0",
 
   "device_requirements": {
     "package": "com.whatsapp.w4b",

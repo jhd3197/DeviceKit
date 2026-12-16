@@ -24,6 +24,8 @@ import logging
 import zipfile
 import importlib
 import subprocess
+import tempfile
+from pathlib import Path
 
 from devicekit.db import session_scope, get_engine
 from devicekit.models import InstalledExtension
@@ -32,6 +34,7 @@ from devicekit.extension_manifest import (
     validate_manifest, safe_extract_path, assert_devicekit_compatible, table_prefix,
     range_satisfies,
 )
+from devicekit.services.driver_releases import DriverReleases, LOCK as DRIVER_RELEASE_LOCK, serialized
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +49,8 @@ SDK_VERSION = "1.0.0"
 _LIST_CONTRIB_KINDS = ("nav", "routes", "widgets", "command_palette")
 
 # devicekit/extensions/ — where backend halves are extracted.
-_EXTENSIONS_PKG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "extensions")
+_EXTENSIONS_PKG_DIR = os.environ.get("DEVICEKIT_EXTENSIONS_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "extensions")
 _EXTENSIONS_PKG_DIR = os.path.normpath(_EXTENSIONS_PKG_DIR)
 
 # builtin-extensions/ at the repo root — self-heal / builtin source (plan 04).
@@ -82,6 +86,10 @@ class ExtensionsMixin:
         if not hasattr(self, "_ext_extension_api"):
             self._ext_extension_api = {}
         os.makedirs(_EXTENSIONS_PKG_DIR, exist_ok=True)
+        if os.environ.get("DEVICEKIT_EXTENSIONS_DIR"):
+            from devicekit import extensions
+            if _EXTENSIONS_PKG_DIR not in extensions.__path__:
+                extensions.__path__.insert(0, _EXTENSIONS_PKG_DIR)
 
         # Let the SDK façade route extension calls back to this live host.
         import devicekit_sdk
@@ -127,12 +135,41 @@ class ExtensionsMixin:
     # ------------------------------------------------------------------
     def list_extensions(self):
         with session_scope() as s:
-            return [e.to_dict() for e in s.query(InstalledExtension).all()]
+            return [self._with_releases(e.to_dict()) for e in s.query(InstalledExtension).all()]
 
     def get_extension(self, slug):
         with session_scope() as s:
             e = s.get(InstalledExtension, slug)
-            return e.to_dict() if e else None
+            return self._with_releases(e.to_dict()) if e else None
+
+    def _with_releases(self, row):
+        release = DriverReleases(_EXTENSIONS_PKG_DIR, row["slug"]).public(row)
+        return {**row, "driver_releases": release} if release else row
+
+    def select_driver_build(self, slug, action, expected, digest):
+        with DRIVER_RELEASE_LOCK:
+            row = self.get_extension(slug)
+            if not row or expected != row.get("sha256"):
+                raise ValueError("The installed build changed. Review the current driver.")
+            store = DriverReleases(_EXTENSIONS_PKG_DIR, slug)
+            record = store.read()
+            if record.get("installation") != row["installed_at"]:
+                raise ValueError("This installation has no retained build.")
+            if action == "cancel":
+                if not record.get("pending") or record["pending"]["sha256"] != digest:
+                    raise ValueError("The pending build changed.")
+                record.pop("pending")
+                store.write(record)
+                store.prune(row)
+            elif action in ("rollback", "retry"):
+                previous = record.get("previous" if action == "rollback" else "deferred") or {}
+                if not digest or previous.get("sha256") != digest:
+                    raise ValueError("Review the selected driver build before scheduling it.")
+                buf = io.BytesIO(store.get(digest))
+                return self._install_from_buffer(buf, source=previous["source"], source_url=previous["source_url"], force=True)
+            else:
+                raise ValueError("Unknown driver build operation.")
+            return self.get_extension(slug)
 
     def get_contributions_envelope(self):
         """Merge every **active** extension's manifest ``contributions`` block into one
@@ -429,13 +466,15 @@ class ExtensionsMixin:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(path):
-                dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-                for fn in files:
+                dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+                for fn in sorted(files):
                     if fn.endswith(_SKIP_FILE_SUFFIXES):
                         continue
                     abs_path = os.path.join(root, fn)
                     rel = os.path.relpath(abs_path, path)
-                    zf.write(abs_path, rel.replace(os.sep, "/"))
+                    info = zipfile.ZipInfo(rel.replace(os.sep, "/"), date_time=(2020, 1, 1, 0, 0, 0))
+                    info.external_attr = 0o100644 << 16
+                    zf.writestr(info, Path(abs_path).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
         buf.seek(0)
         return buf
 
@@ -456,8 +495,23 @@ class ExtensionsMixin:
             zf = zipfile.ZipFile(buf)
         except zipfile.BadZipFile:
             raise ValueError("File is not a valid zip archive")
-        name, prefix = self._find_manifest(zf)
-        manifest = json.loads(zf.read(name))
+        with zf:
+            if len(zf.infolist()) > 12000 or sum(m.file_size for m in zf.infolist()) > 256 * 1024 * 1024:
+                raise ValueError("Driver archive exceeds the file or size limit.")
+            name, prefix = self._find_manifest(zf)
+            if zf.getinfo(name).file_size > 1_000_000:
+                raise ValueError("Driver manifest is too large.")
+            manifest = json.loads(zf.read(name))
+            names = set()
+            for member in zf.infolist():
+                if not member.is_dir():
+                    if member.filename.startswith(("/", "\\")):
+                        raise ValueError("Driver archive members must have relative names.")
+                    safe_extract_path(_EXTENSIONS_PKG_DIR, member.filename)
+                    key = member.filename.casefold()
+                    if key in names:
+                        raise ValueError("Driver archive contains duplicate file names.")
+                    names.add(key)
         return manifest, prefix
 
     def _find_manifest(self, zf):
@@ -473,6 +527,10 @@ class ExtensionsMixin:
     # Core install pipeline (port of _install_from_buffer)
     # ------------------------------------------------------------------
     def _install_from_buffer(self, buf, *, source, source_url, force=False, hot_load=True):
+        with DRIVER_RELEASE_LOCK:
+            return self._install_checked(buf, source=source, source_url=source_url, force=force, hot_load=hot_load)
+
+    def _install_checked(self, buf, *, source, source_url, force, hot_load):
         buf.seek(0)
         digest = hashlib.sha256(buf.getvalue()).hexdigest()
         manifest, prefix = self._read_manifest(buf)
@@ -481,17 +539,41 @@ class ExtensionsMixin:
         self.assert_required_extensions(manifest)
 
         slug = manifest["name"]
+        package_name = self._pkg_name(slug).casefold()
+        with session_scope() as s:
+            if any(other != slug and self._pkg_name(other).casefold() == package_name
+                   for (other,) in s.query(InstalledExtension.slug)):
+                raise ValueError("This driver name conflicts with another installed Python package.")
         existing = self.get_extension(slug)
+        if existing and manifest["version"] != existing["version"]:
+            for dependent in self.active_dependents(slug):
+                requires = self.get_extension(dependent)["manifest"]["requires_extensions"][slug]
+                if not range_satisfies(manifest["version"], requires):
+                    raise ValueError(f"{dependent} requires {slug} {requires}. Review the dependent driver first.")
         if existing and existing["status"] in (STATUS_ACTIVE, STATUS_DISABLED) and not force:
             raise ValueError(
                 f"Extension '{slug}' is already installed (v{existing['version']}). "
                 f"Uninstall first to reinstall.")
 
+        store = DriverReleases(_EXTENSIONS_PKG_DIR, slug)
+        if existing and hot_load and getattr(self, "_flask_app", None) is not None:
+            if existing["sha256"] == digest and existing["status"] != STATUS_ERROR:
+                store.retain(buf.getvalue(), digest)
+                return existing
+            target = {"version": manifest["version"], "sha256": digest, "source": source, "source_url": source_url}
+            store.retain(buf.getvalue(), digest)
+            try:
+                store.stage(existing, target)
+            finally:
+                store.prune(existing)
+            return self.get_extension(slug)
+
         url_prefix = manifest.get("url_prefix") or f"/extensions/{slug}"
         now = time.time()
 
-        # Persist the row early (status active) so the boot loader / status guard have
-        # authoritative state even if hot-load fails.
+        store.retain(buf.getvalue(), digest)
+        self._extract(buf, prefix, slug, manifest)
+        # Runtime imports use this managed row to authorize routes and tag step types.
         with session_scope() as s:
             row = s.get(InstalledExtension, slug)
             if not row:
@@ -503,7 +585,7 @@ class ExtensionsMixin:
             row.manifest = manifest
             row.permissions = manifest.get("permissions", [])
             row.url_prefix = url_prefix
-            row.status = STATUS_ACTIVE
+            row.status = STATUS_DISABLED if existing and existing["status"] == STATUS_DISABLED else STATUS_ACTIVE
             row.source = source
             row.source_url = source_url
             row.sha256 = digest
@@ -513,7 +595,6 @@ class ExtensionsMixin:
                 row.config = {}
 
         try:
-            self._extract(buf, prefix, slug, manifest)
             if hot_load:
                 self._activate_extension(slug, manifest, url_prefix, run_install_hook=True)
         except Exception as e:
@@ -549,10 +630,21 @@ class ExtensionsMixin:
         """Extract the archive's ``backend/`` subtree to ``devicekit/extensions/<slug>/``
         with Zip-Slip defense. requirements.txt is only pip-installed behind an env flag."""
         dest = self._ext_dir(slug)
-        if os.path.isdir(dest):
-            shutil.rmtree(dest)
-        os.makedirs(dest, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=_EXTENSIONS_PKG_DIR) as temporary:
+            stage = os.path.join(temporary, "new")
+            original = os.path.join(temporary, "old")
+            os.mkdir(stage)
+            self._extract_backend(buf, prefix, slug, manifest, stage)
+            if os.path.isdir(dest):
+                os.rename(dest, original)
+            try:
+                os.rename(stage, dest)
+            except OSError:
+                if os.path.isdir(original):
+                    os.rename(original, dest)
+                raise
 
+    def _extract_backend(self, buf, prefix, slug, manifest, dest):
         buf.seek(0)
         zf = zipfile.ZipFile(buf)
         wrote_backend = False
@@ -586,7 +678,8 @@ class ExtensionsMixin:
     def _maybe_pip_install(self, slug, req_path):
         if os.environ.get("DEVICEKIT_ALLOW_EXTENSION_PIP", "").lower() in ("1", "true", "yes"):
             logger.warning(f"Installing requirements for extension '{slug}' (pip enabled)")
-            subprocess.check_call(["python", "-m", "pip", "install", "-r", req_path])
+            subprocess.check_call(["python", "-m", "pip", "install", "-r", req_path],
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         else:
             logger.warning(
                 f"Extension '{slug}' ships requirements.txt but "
@@ -596,7 +689,7 @@ class ExtensionsMixin:
     # ------------------------------------------------------------------
     # Activation (hot-load) + status guard
     # ------------------------------------------------------------------
-    def _activate_extension(self, slug, manifest, url_prefix, run_install_hook=False):
+    def _activate_extension(self, slug, manifest, url_prefix, run_install_hook=False, *, strict=False, enabled=True):
         """Import the extension's backend and wire its contribution points into the running
         app. Blueprint failure is fatal (flips row to error); lifecycle hooks are best-effort."""
         importlib.invalidate_caches()
@@ -608,12 +701,19 @@ class ExtensionsMixin:
             bp = getattr(mod, attr)
             self._register_ext_blueprint(bp, url_prefix, slug)
 
+        if not enabled:
+            self._extensions[slug] = {"manifest": manifest, "url_prefix": url_prefix, "status": STATUS_DISABLED}
+            return
+
         # Contribution points (step types / FQL fields / AI tools / models) are wired in
         # Phase 2 via _register_contributions; kept best-effort so a blueprint-only
         # extension activates cleanly.
         try:
             self._register_contributions(slug, manifest)
         except Exception as e:
+            if strict:
+                self._deregister_contributions(slug, manifest)
+                raise
             logger.warning(f"Contribution registration failed for '{slug}': {e}")
 
         self._extensions[slug] = {
@@ -647,8 +747,11 @@ class ExtensionsMixin:
             steps_ref = manifest.get("step_types")
             if steps_ref:
                 specs = self._import_ext_ref(slug, steps_ref)()
+                build = (self.get_extension(slug) or {}).get("sha256")
+                driver = {"slug": slug, "version": manifest["version"],
+                          "permissions": sorted(manifest.get("permissions") or [])}
                 for type_name, spec in (specs or {}).items():
-                    devicekit_sdk.register_step_type(type_name, spec)
+                    devicekit_sdk.register_step_type(type_name, {**spec, "driver": driver, "driver_build": build})
 
             # FQL fields — func returns {field_name: {resolver, description}}.
             fql_ref = manifest.get("fql_fields")
@@ -727,11 +830,15 @@ class ExtensionsMixin:
                 name = data.get("name") or os.path.splitext(os.path.basename(str(rel)))[0]
                 if name in existing_names:
                     continue
+                from devicekit.services.template_catalog import validate_manual_graph
+                graph = data.get("graph")
+                validate_manual_graph(graph)
                 tags = list(dict.fromkeys((data.get("tags") or []) + [source_tag]))
                 self.create_automation(
                     name=name,
                     description=data.get("description", ""),
                     steps=data.get("steps") or [],
+                    graph=graph,
                     tags=tags)
                 existing_names.add(name)
                 logger.info(f"Seeded automation template '{name}' from extension '{slug}'")
@@ -828,11 +935,14 @@ class ExtensionsMixin:
     # ------------------------------------------------------------------
     # Enable / disable
     # ------------------------------------------------------------------
+    @serialized
     def enable_extension(self, slug):
         with session_scope() as s:
             row = s.get(InstalledExtension, slug)
             if not row:
                 return None
+            if row.status == STATUS_ERROR:
+                raise ValueError("Restore the driver to a working build before enabling it.")
             row.status = STATUS_ACTIVE
             row.updated_at = time.time()
             result = row.to_dict()
@@ -840,7 +950,12 @@ class ExtensionsMixin:
         try:
             self._register_contributions(slug, result["manifest"])
         except Exception as e:
-            logger.warning(f"Re-register on enable failed for '{slug}': {e}")
+            self._deregister_contributions(slug, result["manifest"])
+            with session_scope() as s:
+                row = s.get(InstalledExtension, slug)
+                row.status = STATUS_DISABLED
+                row.error = "Registration failed. Review the driver before enabling it again."
+            raise ValueError("The driver could not register its contributions.") from e
         # Resume the extension's schedules — ensure() preserves the paused flag, so they need
         # an explicit un-pause.
         if hasattr(self, "resume_jobs"):
@@ -853,6 +968,7 @@ class ExtensionsMixin:
         logger.info(f"Enabled extension '{slug}'")
         return result
 
+    @serialized
     def disable_extension(self, slug):
         with session_scope() as s:
             row = s.get(InstalledExtension, slug)
@@ -916,6 +1032,7 @@ class ExtensionsMixin:
     # ------------------------------------------------------------------
     # Uninstall (keep-data default; purge drops ext_<slug>_* tables)
     # ------------------------------------------------------------------
+    @serialized
     def uninstall_extension(self, slug, purge=False, force=False):
         row = self.get_extension(slug)
         if not row:
@@ -960,6 +1077,7 @@ class ExtensionsMixin:
 
         if purge:
             self._drop_ext_tables(slug)
+            DriverReleases(_EXTENSIONS_PKG_DIR, slug).purge()
 
         dest = self._ext_dir(slug)
         if os.path.isdir(dest):
@@ -995,12 +1113,14 @@ class ExtensionsMixin:
     # ------------------------------------------------------------------
     # Boot loader + self-heal
     # ------------------------------------------------------------------
-    def load_all_extensions(self, app):
+    @serialized
+    def load_all_extensions(self, app, *, strict=False):
         """At boot: repair any missing extractions, then hot-load every active extension.
         Called from ``build_app`` after the core blueprints register (app not yet serving,
         so blueprint registration is normal)."""
         self.init_extensions()
         self._flask_app = app
+        prepared = self._prepare_driver_updates()
         try:
             self.repair_missing_extensions()
         except Exception as e:
@@ -1008,14 +1128,18 @@ class ExtensionsMixin:
 
         with session_scope() as s:
             rows = [
-                (r.slug, r.manifest, r.url_prefix)
+                (r.slug, r.manifest, r.url_prefix, r.status)
                 for r in s.query(InstalledExtension)
                 .filter(InstalledExtension.status.in_((STATUS_ACTIVE, STATUS_DISABLED)))
                 .all()
             ]
-        for slug, manifest, url_prefix in rows:
+        for slug, manifest, url_prefix, status in rows:
             try:
-                self._activate_extension(slug, manifest, url_prefix, run_install_hook=False)
+                self._activate_extension(slug, manifest, url_prefix, strict=strict or slug in prepared,
+                                         enabled=status == STATUS_ACTIVE)
+                if slug in prepared:
+                    store, previous = prepared[slug]
+                    store.finish(self.get_extension(slug), previous)
             except Exception as e:
                 logger.error(f"Failed to load extension '{slug}': {e}")
                 with session_scope() as s:
@@ -1023,32 +1147,64 @@ class ExtensionsMixin:
                     if r:
                         r.status = STATUS_ERROR
                         r.error = f"Failed to load: {e}"
+                if slug in prepared:
+                    store, previous = prepared[slug]
+                    row = self.get_extension(slug)
+                    store.finish(row, previous)
+                    store.fail(row)
+                if strict:
+                    raise ValueError(f"Could not start the selected build of {slug}.") from e
         if rows:
             logger.info(f"Loaded {len(rows)} extension(s) at boot")
+
+    def _prepare_driver_updates(self):
+        prepared = {}
+        with DRIVER_RELEASE_LOCK:
+            for row in self.list_extensions():
+                slug = row["slug"]
+                store = DriverReleases(_EXTENSIONS_PKG_DIR, slug)
+                record = store.read()
+                target = record.get("pending")
+                if not target or record.get("installation") != row["installed_at"]:
+                    continue
+                try:
+                    if row["sha256"] not in {record["expected"], target["sha256"]}:
+                        raise ValueError("The installed driver changed after the update was requested.")
+                    buf = io.BytesIO(store.get(target["sha256"]))
+                    manifest, _ = self._read_manifest(buf)
+                    if manifest["name"] != slug or manifest["version"] != target["version"]:
+                        raise ValueError("The reviewed driver does not match the installation.")
+                    self._install_checked(buf, source=target["source"], source_url=target["source_url"], force=True, hot_load=False)
+                    prepared[slug] = (store, record.get("from_build"))
+                except Exception as exc:
+                    logger.error("Driver update for %s stopped: %s", slug, exc)
+                    store.fail(row)
+        return prepared
 
     def repair_missing_extensions(self):
         """Self-heal extractions lost to an image rebuild: re-install from
         ``builtin-extensions/`` or re-download from ``source_url``."""
         with session_scope() as s:
             candidates = [
-                (r.slug, r.source, r.source_url, r.status)
+                (r.slug, r.source, r.source_url, r.sha256)
                 for r in s.query(InstalledExtension)
                 .filter(InstalledExtension.status.in_((STATUS_ACTIVE, STATUS_DISABLED, STATUS_ERROR)))
                 .all()
             ]
-        for slug, source, source_url, status in candidates:
+        for slug, source, source_url, digest in candidates:
             entry_init = os.path.join(self._ext_dir(slug), "__init__.py")
             if os.path.exists(entry_init):
                 continue  # extraction present
             try:
-                if source == "builtin":
-                    self._install_from_buffer(
-                        self._zip_local_tree(os.path.join(BUILTIN_EXTENSIONS_DIR, source_url or slug)),
-                        source="builtin", source_url=source_url, force=True, hot_load=False)
+                store = DriverReleases(_EXTENSIONS_PKG_DIR, slug)
+                if not digest:
+                    raise ValueError("Missing original driver fingerprint. Review and install this driver again.")
+                if store.archive(digest).is_file():
+                    buf = io.BytesIO(store.get(digest))
+                elif source == "builtin":
+                    buf = self._zip_local_tree(os.path.join(BUILTIN_EXTENSIONS_DIR, source_url or slug))
                 elif source in ("url", "registry") and source_url:
                     buf = io.BytesIO(self._download_zip(source_url))
-                    self._install_from_buffer(
-                        buf, source=source, source_url=source_url, force=True, hot_load=False)
                 else:
                     with session_scope() as s:
                         r = s.get(InstalledExtension, slug)
@@ -1056,6 +1212,8 @@ class ExtensionsMixin:
                             r.status = STATUS_ERROR
                             r.error = "Extraction missing and no re-install source; re-upload."
                     continue
+                self._verify_sha256(buf, digest)
+                self._install_from_buffer(buf, source=source, source_url=source_url, force=True, hot_load=False)
                 logger.info(f"Repaired missing extension '{slug}'")
             except Exception as e:
                 logger.error(f"Repair failed for '{slug}': {e}")

@@ -27,7 +27,7 @@ def redact(value, _depth=0):
     Recurses into dicts/lists; a key that looks secret has its entire value replaced (so nested
     secret structures are masked wholesale). Depth-bounded against pathological nesting."""
     if _depth >= _MAX_DEPTH:
-        return value
+        return _MASK if isinstance(value, (dict, list, tuple)) else value
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():

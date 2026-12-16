@@ -1,17 +1,10 @@
-// API Access pane (plan 12): view/set the X-API-Key the frontend sends.
-//
-// DeviceKit's server-side auth is the `API_KEY` env var (empty = auth disabled in dev). The
-// frontend attaches whatever key is stored in localStorage (`devicekit_api_key`) as the
-// `X-API-Key` header (see api.js). This pane surfaces and edits that local key — the piece a
-// user actually controls from the browser — with show/hide + copy. Scoped/rotatable keys are
-// a future server feature; noted here so the pane has a home for them.
 import React, { useState } from 'react'
 import { Eye, EyeOff, Copy, Check, KeyRound } from 'lucide-react'
 import { Pane, Field, SaveBar } from './fields'
 
 const LS_KEY = 'devicekit_api_key'
 
-export default function ApiAccess({ register }) {
+export default function ApiAccess({ register, onKeySaved, loadError }) {
   const reg = register || (() => ({}))
   const [value, setValue] = useState(() => localStorage.getItem(LS_KEY) || '')
   const [baseline, setBaseline] = useState(value)
@@ -26,6 +19,7 @@ export default function ApiAccess({ register }) {
     else localStorage.removeItem(LS_KEY)
     setBaseline(value)
     setSavedAt(Date.now())
+    onKeySaved?.()
   }
 
   const copy = async () => {
@@ -38,14 +32,23 @@ export default function ApiAccess({ register }) {
     }
   }
 
+  if (import.meta.env.VITE_API_KEY) {
+    return (
+      <Pane title="Browser API key" description="This build supplies the API key.">
+        <p {...reg('api-key')}>Change VITE_API_KEY in the frontend build configuration to replace it.</p>
+      </Pane>
+    )
+  }
+
   return (
     <Pane
-      title="API Access"
-      description="The X-API-Key this browser sends with every request. It must match the backend's API_KEY env var (empty = auth disabled in dev)."
+      title="Browser API key"
+      description="This browser sends the key with API requests to DeviceKit."
     >
+      {loadError && <p role="alert" className="text-err">Could not load server settings. {loadError}</p>}
       <Field
         label="API key"
-        help="Stored in this browser only. Reloads pick it up automatically."
+        help="Saved in this browser only. Leave blank to remove the stored key."
         htmlFor="api-key"
         register={reg('api-key')}
       >
@@ -57,7 +60,7 @@ export default function ApiAccess({ register }) {
               type={show ? 'text' : 'password'}
               value={value}
               onChange={(e) => setValue(e.target.value)}
-              placeholder="No key set (dev mode)"
+              placeholder="No key stored"
               className="w-full bg-body border border-alt rounded-md pl-9 pr-3 py-2 text-sm text-zinc-200 font-mono placeholder:text-zinc-600 focus:outline-none focus:border-accent"
             />
           </div>
@@ -82,9 +85,8 @@ export default function ApiAccess({ register }) {
       </Field>
 
       <div className="rounded-md border border-main bg-card p-4 text-xs text-zinc-500 leading-relaxed">
-        Scoped, server-issued keys (per-agent, revocable) are a planned backend feature. Today
-        a single shared key gates the API; set it in the backend <span className="font-mono text-zinc-400">.env</span>{' '}
-        as <span className="font-mono text-zinc-400">API_KEY</span> and paste the same value here.
+        Use a server-issued key or the shared key configured by your administrator.
+        Changes apply to new requests. Reload to reconnect existing streams.
       </div>
 
       <SaveBar dirty={dirty} saving={false} savedAt={savedAt} onSave={save} onReset={() => setValue(baseline)} />

@@ -1,5 +1,7 @@
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:7317'
-const API_KEY = import.meta.env.VITE_API_KEY || localStorage.getItem('devicekit_api_key') || ''
+import { authenticatedEvents } from './events'
+
+const API = document.querySelector('meta[name="devicekit-api"]')?.content || import.meta.env.VITE_API_URL || 'http://127.0.0.1:7317'
+const apiKey = () => import.meta.env.VITE_API_KEY || localStorage.getItem('devicekit_api_key') || ''
 
 // Identity/RBAC (plan 20): the login-session token + active workspace live in localStorage.
 const SESSION_LS = 'devicekit_session'
@@ -22,7 +24,8 @@ export function setActiveWorkspace(id) {
 
 function authHeaders() {
   const headers = {}
-  if (API_KEY) headers['X-API-Key'] = API_KEY
+  const key = apiKey()
+  if (key) headers['X-API-Key'] = key
   const token = getSessionToken()
   if (token) headers['X-Session-Token'] = token
   const ws = getActiveWorkspace()
@@ -33,8 +36,8 @@ function authHeaders() {
 async function request(url, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...authHeaders(), ...options.headers }
   const res = await fetch(`${API}${url}`, {
-    headers,
     ...options,
+    headers,
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }))
@@ -159,6 +162,8 @@ export const api = {
 
   // Settings (durable, schema-backed — plan 12)
   getSettings: () => request('/settings'),
+  templateAccess: (data) => request('/settings/template-access',
+    data ? { method: 'POST', body: JSON.stringify(data) } : {}),
   updateSettings: (data) =>
     request('/settings', { method: 'PUT', body: JSON.stringify(data) }),
 
@@ -167,7 +172,47 @@ export const api = {
 
   // Automations
   getStepTypes: () => request('/automations/step-types'),
-  getAutomations: () => request('/automations'),
+  getAutomations: ({operations = false} = {}) => request(operations ? '/automations?operations=1' : '/automations'),
+  getAutomationTemplates: () => request('/automations/templates'),
+  phoneLibrary: () => request('/automations/library'),
+  requestWorkflowApproval: (id, data) => request('/automations/'+encodeURIComponent(id)+'/approval-requests',
+    {method:'POST', body:JSON.stringify(data)}),
+  workflowApprovals: (state, offset=0) => request('/automations/approval-requests?state='+state+'&offset='+offset),
+  workflowApproval: id => request('/automations/approval-requests/'+encodeURIComponent(id)),
+  decideWorkflowApproval: (id, data) => request('/automations/approval-requests/'+encodeURIComponent(id)+'/decision',
+    {method:'POST', body:JSON.stringify(data)}),
+  actionHealth: mode => request('/automations/action-health?mode=' + encodeURIComponent(mode)),
+  feedConnections: () => request('/automations/feed-connections'),
+  createFeed: data => request('/automations/feed-connections', {method:'POST', body:JSON.stringify(data)}),
+  sourceIntake: id => request('/automations/feed-connections/'+encodeURIComponent(id)+'/intake'),
+  sourceDeliveryKey: (id, generation, hours) => request('/automations/feed-connections/'+encodeURIComponent(id)+'/delivery-key',
+    {method:'POST',body:JSON.stringify({generation,hours})}),
+  submitSource: (source, format, body) => request('/automations/feed-connections/'+encodeURIComponent(source.id)+'/deliver?format='+encodeURIComponent(format),
+    {method:'POST',headers:{'X-Source-Revision':String(source.revision),'Content-Type':format==='rss'?'application/xml':'application/json'},body}),
+  setFeedEnabled: (id, enabled, revision) => request('/automations/feed-connections/'+encodeURIComponent(id),
+    {method:'PUT', body:JSON.stringify({enabled,revision})}),
+  feedItems: (id, cursor) => request('/automations/feed-connections/'+encodeURIComponent(id)+'/items'+
+    (cursor ? '?cursor='+encodeURIComponent(cursor) : '')),
+  feedDigests: id => request('/automations/feed-connections/'+encodeURIComponent(id)+'/digests'),
+  feedDigest: (id, digest) => request('/automations/feed-connections/'+encodeURIComponent(id)+'/digests/'+encodeURIComponent(digest)),
+  phoneOperations: (data) => request('/automations/phone-operations',
+    data ? { method: 'PUT', body: JSON.stringify(data) } : {}),
+  workflowLimits: (id, changes) => request('/automations/' + encodeURIComponent(id) + '/limits',
+    changes ? {method:'PUT', body:JSON.stringify(changes)} : undefined),
+  templatePackages: () => request('/automations/library/packages'),
+  phoneTask: (op, data) => request('/automations/library/' + op, {
+    method: 'POST', body: JSON.stringify(data),
+  }),
+  activation: (id, data) => request('/automations/' + id + '/activation',
+    data ? { method: 'POST', body: JSON.stringify(data) } : {}),
+  previewTemplate: (slug, inputs, signal) =>
+    request(`/automations/templates/${encodeURIComponent(slug)}/preview`, {
+      method: 'POST', body: JSON.stringify({ inputs }), signal,
+    }),
+  installTemplate: (slug, inputs, fingerprint) =>
+    request(`/automations/templates/${encodeURIComponent(slug)}/install`, {
+      method: 'POST', body: JSON.stringify({ inputs, fingerprint }),
+    }),
   getAutomation: (id) => request(`/automations/${id}`),
   createAutomation: (data) =>
     request('/automations', { method: 'POST', body: JSON.stringify(data) }),
@@ -175,24 +220,55 @@ export const api = {
     request(`/automations/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteAutomation: (id) =>
     request(`/automations/${id}`, { method: 'DELETE' }),
-  runAutomation: (id, deviceId, selfHeal = false) =>
+  runAutomation: (id, deviceId, selfHeal = false, fingerprint) =>
     request(`/automations/${id}/run`, {
       method: 'POST',
-      body: JSON.stringify({ device_id: deviceId, self_heal: selfHeal }),
+      body: JSON.stringify({ device_id: deviceId, self_heal: selfHeal, fingerprint }),
     }),
   getAutomationRuns: (params) => {
     const q = new URLSearchParams(params).toString()
     return request(`/automations/runs${q ? `?${q}` : ''}`)
   },
+  rehearseAutomation: (id, data) => request(`/automations/${id}/rehearsal`, {
+    method: 'POST', body: JSON.stringify(data),
+  }),
   getAutomationRun: (id) => request(`/automations/runs/${id}`),
+  reviewSelectorRepair: (id, data) => request(`/automations/runs/${id}/selector-repair`, {
+    method: 'POST', body: JSON.stringify(data),
+  }),
+  getRunReviews: (state, offset = 0, limit = 25) =>
+    request('/automations/run-reviews?' + new URLSearchParams({ state, offset, limit })),
+  getSharedPosts: (state, offset) =>
+    request('/automations/shared-posts?' + new URLSearchParams({ state, offset })),
+  sharePost: (url, topic) => request('/automations/shared-posts', {
+    method: 'POST', body: JSON.stringify({ url, topic }),
+  }),
+  dismissPost: id => request('/automations/shared-posts/' + id + '/dismiss', { method: 'POST' }),
+  getSharedPostDigest: () => request('/automations/shared-posts/digest'),
+  resolveRunReview: (id, observed) => request(`/automations/runs/${id}/review`, {
+    method: 'POST', body: JSON.stringify(observed),
+  }),
   cancelAutomationRun: (id) =>
     request(`/automations/runs/${id}/cancel`, { method: 'POST' }),
 
   // Workflow graphs (plan 22) — tramo WorkflowDoc storage + node pack + triggers
   getNodePack: () => request('/automations/node-pack'),
   getAutomationGraph: (id) => request(`/automations/${id}/graph`),
-  saveAutomationGraph: (id, graph) =>
-    request(`/automations/${id}/graph`, { method: 'PUT', body: JSON.stringify({ graph }) }),
+  getAutomationOrder: (id) => request(`/automations/${id}/ordered`),
+  previewAutomationOrder: (id, steps, fingerprint) => request(`/automations/${id}/ordered/preview`, {
+    method: 'POST', body: JSON.stringify({ steps, fingerprint }),
+  }),
+  simulateAutomation: (id, data) => request(id ? `/automations/${id}/simulate` : '/automations/simulate', {
+    method: 'POST', body: JSON.stringify(data),
+  }),
+  listWorkflowSamples: (id) => request(`/automations/${id}/samples`),
+  getWorkflowSample: (id, sample) => request(`/automations/${id}/samples/${sample}`),
+  saveWorkflowSample: (id, data) => request(`/automations/${id}/samples`, {
+    method: 'POST', body: JSON.stringify(data),
+  }),
+  deleteWorkflowSample: (id, sample) => request(`/automations/${id}/samples/${sample}`, { method: 'DELETE' }),
+  saveAutomationGraph: (id, graph, fingerprint) =>
+    request(`/automations/${id}/graph`, { method: 'PUT', body: JSON.stringify({ graph, fingerprint }) }),
   validateAutomationGraph: (id, graph) =>
     request(`/automations/${id}/validate`, {
       method: 'POST',
@@ -208,15 +284,18 @@ export const api = {
     request(`/automations/${id}/webhook-token`, { method: 'DELETE' }),
 
   // Recording
-  startRecording: (deviceId) =>
+  startRecording: (deviceId, semantic = false) =>
     request('/automations/record/start', {
       method: 'POST',
-      body: JSON.stringify({ device_id: deviceId }),
+      body: JSON.stringify({ device_id: deviceId, semantic }),
     }),
-  stopRecording: (sessionId) =>
+  recordPhoneTap: (sessionId, data) => request(`/automations/record/${sessionId}/tap`, {
+    method:'POST',body:JSON.stringify(data),
+  }),
+  stopRecording: (sessionId, saveAs) =>
     request('/automations/record/stop', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify({ session_id: sessionId, save_as:saveAs }),
     }),
   recordAction: (sessionId, action) =>
     request('/automations/record/action', {
@@ -417,7 +496,8 @@ export const api = {
   // Streaming
   streamUrl: (id, fps, quality) => {
     const params = new URLSearchParams({ fps: String(fps), quality: String(quality) })
-    if (API_KEY) params.set('api_key', API_KEY)
+    const key = apiKey()
+    if (key) params.set('api_key', key)
     return `${API}/devices/${id}/stream?${params}`
   },
   getStreamStatus: (id) => request(`/devices/${id}/stream/status`),
@@ -470,6 +550,9 @@ export const api = {
   disableExtension: (slug) =>
     request(`/extensions/${slug}/disable`, { method: 'POST' }),
   getExtensionConfig: (slug) => request(`/extensions/${slug}/config`),
+  selectDriverBuild: (ext, action, build) => request(`/extensions/${ext.slug}/builds/${action}`, {
+    method: 'POST', body: JSON.stringify({installed: ext.sha256, build}),
+  }),
   updateExtensionConfig: (slug, data) =>
     request(`/extensions/${slug}/config`, { method: 'PUT', body: JSON.stringify(data) }),
 
@@ -731,14 +814,13 @@ export const api = {
 }
 
 export function subscribeToEvents(handlers = {}) {
-  // EventSource can't set headers, so pass auth as query params (backend accepts both).
   const params = new URLSearchParams()
-  if (API_KEY) params.set('api_key', API_KEY)
   const token = getSessionToken()
-  if (token) params.set('session_token', token)
+  const workspace = getActiveWorkspace()
+  if (workspace) params.set('workspace_id', workspace)
   const qs = params.toString()
   const url = qs ? `${API}/events/stream?${qs}` : `${API}/events/stream`
-  const es = new EventSource(url)
+  const es = apiKey() || token ? authenticatedEvents(`${API}/events/stream`, authHeaders) : new EventSource(url)
 
   es.addEventListener('device_state', (e) => {
     handlers.onDeviceState?.(JSON.parse(e.data))

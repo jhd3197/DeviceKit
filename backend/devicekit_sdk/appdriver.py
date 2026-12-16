@@ -29,6 +29,7 @@ import tempfile
 from sqlalchemy import Table, Column, String, Float, select, insert, update, delete
 
 import devicekit_sdk
+from devicekit.services.workflow_screen import ScreenUnavailable, external_screen
 from devicekit.extension_manifest import table_prefix, range_satisfies, _parse_version
 
 
@@ -422,16 +423,31 @@ class AppDriver:
                 f"{ceiling} — refusing by policy (reprovision to the pinned build to remediate)")
         return version
 
-    def run(self, flow, device_id, *, ceiling=None, variables=None):
+    def run(self, flow, device_id, *, ceiling=None, variables=None, on_refusal=None):
         """Resolve the adapter for this device's installed version and run its steps in order.
         Returns ``{flow, device_id, version, adapter, steps, vars}``. Raises a specific
         :class:`AppDriverError` on any unsupported outcome — the caller alerts, it never taps."""
-        version = self.check_version(device_id, ceiling=ceiling)
-        adapter = self.resolve(flow, version)          # raises NoAdapterError on no match
-        ctx = StepContext(self, device_id, version, variables=variables)
-        results = []
-        for step in adapter.steps:
-            results.append(step(ctx))
+        devicekit_sdk.require_permission(self.slug, "device.control")
+        try:
+            with external_screen(devicekit_sdk.get_host(), device_id) as verify:
+                version = self.check_version(device_id, ceiling=ceiling)
+                adapter = self.resolve(flow, version)
+                ctx = StepContext(self, device_id, version, variables=variables)
+                results = []
+                try:
+                    for step in adapter.steps:
+                        verify()
+                        results.append(step(ctx))
+                except AppDriverError:
+                    # Clean up only a flow that actually entered its adapter, on the
+                    # original transport and while it still owns the screen.
+                    if on_refusal is not None:
+                        verify()
+                        on_refusal(ctx)
+                    raise
+                verify()
+        except ScreenUnavailable as exc:
+            raise AppDriverError(str(exc)) from exc
         return {
             "flow": flow, "device_id": device_id, "version": version,
             "adapter": adapter.name or adapter.version_range,

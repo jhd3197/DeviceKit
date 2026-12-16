@@ -14,7 +14,7 @@ import logging
 from devicekit.db import session_scope
 from devicekit.models import Backup
 from devicekit.models.backup import (
-    VERIFY_DRILLED, DRILL_PASSED, DRILL_FAILED, DRILL_SKIPPED_NO_SPACE)
+    VERIFY_DRILLED, VERIFY_HASHED, DRILL_PASSED, DRILL_FAILED, DRILL_SKIPPED_NO_SPACE)
 from devicekit.backup import service as backup_service
 from devicekit.backup import verify as backup_verify
 from devicekit.backup import drill as backup_drill
@@ -62,12 +62,8 @@ class BackupMixin:
         return d
 
     def _database_url(self):
-        try:
-            from config import DEVICEKIT_DATABASE_URL
-            return DEVICEKIT_DATABASE_URL
-        except Exception:
-            from devicekit.db import get_engine
-            return str(get_engine().url)
+        from devicekit.db import get_engine
+        return str(get_engine().url)
 
     def _config_snapshot(self):
         """Keys + types only of the config module — never values (scrub-first)."""
@@ -118,8 +114,7 @@ class BackupMixin:
         with session_scope() as s:
             row = s.get(Backup, backup_id)
             if row:
-                # Don't downgrade a `drilled` row below its drill result on a re-verify.
-                if row.verify_level != VERIFY_DRILLED:
+                if row.verify_level != VERIFY_DRILLED or ladder["level"] != VERIFY_HASHED:
                     row.verify_level = ladder["level"]
                 row.verify_detail = ladder["detail"]
         return ladder
@@ -142,7 +137,7 @@ class BackupMixin:
         # writes its result (the row's own prior drill_status is included, so repeatedly
         # drilling the same backup doesn't re-alert).
         prev_status = self._latest_drill_status()
-        result = backup_drill.run_drill(b["path"], scratch_root=self._backups_dir())
+        result = backup_drill.run_drill(b["path"], scratch_root=self._backups_dir(), manifest_path=b["manifest_path"])
         status = result["status"]
         with session_scope() as s:
             row = s.get(Backup, b["id"])
@@ -196,7 +191,9 @@ class BackupMixin:
                     "detail": "no restore drill has run yet" if total else "no backups exist",
                     "repairable": True, "repair_ref": BACKUP_DRILL_KIND}
         status = latest_drilled["drill_status"]
-        if status == DRILL_PASSED:
+        if status == DRILL_PASSED and latest_drilled["verify_level"] != VERIFY_DRILLED:
+            level, detail = "fail", "the previously drilled backup needs verification and a new restore drill"
+        elif status == DRILL_PASSED:
             level, detail = "ok", "latest restore drill passed"
         elif status == DRILL_SKIPPED_NO_SPACE:
             level, detail = "warn", "restore drill skipped — insufficient free space"

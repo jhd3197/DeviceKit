@@ -260,6 +260,18 @@ The five capabilities and what each grants are documented in the
 
 ---
 
+## Verified state actions
+
+Use `devicekit_sdk.StateAction` for a driver action that can observe whether its item already has the requested state. Supply an action name, human label, Android package, initial state, target state and optional inclusive range of Android version codes. The registered step should hold the normal workflow screen reservation. Read the installed version from the selected phone.
+
+Pass three driver callbacks to `StateAction.run`.
+
+1. `open_item()` navigates to the exact item and account. It may leave the app on that item.
+2. `inspect(confirming)` returns `Observation(state, control)`. Check the package, account, stable item identity and unique status marker. The control can identify the one reviewed change. When confirming, wait within a bounded timeout for the resulting state.
+3. `apply(observation)` performs the single change against the observed control. DeviceKit writes its intent before calling this function and confirms the receipt after observing the target state on the same phone.
+
+An already-satisfied action returns zero changes. A rehearsal reads the state and returns `would_change`. An unknown app version or state blocks execution. Losing confirmation after a change produces an operator review. The Reader implementation uses this contract for independent bookmark and read states. [Reader driver](../../backend/devicekit/services/reader_action.py) · [Worker and SDK tests](../../backend/tests/test_verified_state_actions.py)
+
 ## `appdriver` (app-driver framework, plan 18)
 
 `devicekit_sdk.appdriver` is the reusable core for extensions that **provision and drive a

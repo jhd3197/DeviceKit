@@ -9,8 +9,10 @@ Both are namespaced under the slug, so ``uninstall --purge`` drops them.
 """
 import time
 import uuid
+import json
 
-from sqlalchemy import Table, Column, String, Float, Text, Index, select, insert
+from sqlalchemy import Table, Column, String, Float, Text, Index, select, insert, update
+from sqlalchemy.exc import IntegrityError
 
 import devicekit_sdk
 from devicekit_sdk import appdriver
@@ -21,7 +23,11 @@ _table = None
 
 # A target is done for the day once a row has one of these statuses. ``dry_run`` only counts while
 # the extension is still in dry-run mode (see :func:`done_today`).
-DONE = ("sent", "unverified")
+DONE = ("sending", "sent", "unverified")
+
+
+class AlreadySubmitted(RuntimeError):
+    pass
 
 
 def register(db):
@@ -71,6 +77,33 @@ def rows_for(day, post_key, target):
     with devicekit_sdk.db.session() as s:
         q = select(t).where(t.c.day == day, t.c.post_key == post_key, t.c.target == target)
         return [dict(r) for r in s.execute(q).mappings().all()]
+
+
+def reserve_submission(day, post_key, target, *, name, device_id, app_version):
+    """Persist one intent before Send; the primary key also arbitrates concurrent ticks."""
+    t = sent_table()
+    key = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([SLUG, day, post_key, target])).hex
+    try:
+        with devicekit_sdk.db.session() as s:
+            s.execute(insert(t).values(id=key, day=day, post_key=post_key, target=target,
+                      name=name, device_id=device_id, app_version=app_version, created_at=time.time(),
+                      status="sending", detail="Submission started. Check the destination if confirmation is missing."))
+    except IntegrityError as exc:
+        if any(row["id"] == key for row in rows_for(day, post_key, target)):
+            raise AlreadySubmitted("A submission for this destination was already recorded.") from exc
+        raise
+    return key
+
+
+def finish_submission(key, status, detail):
+    if status not in ("sent", "unverified"):
+        raise ValueError("Invalid submission result")
+    t = sent_table()
+    with devicekit_sdk.db.session() as s:
+        changed = s.execute(update(t).where(t.c.id == key, t.c.status == "sending")
+                            .values(status=status, detail=str(detail)[:2000])).rowcount
+        if changed != 1:
+            raise ValueError("Submission receipt is no longer pending.")
 
 
 def done_today(day, post_key, target, *, dry_run):

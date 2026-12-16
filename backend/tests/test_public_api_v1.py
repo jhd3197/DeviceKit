@@ -52,6 +52,9 @@ class _V1Host(ApiKeysMixin, IdentityMixin, AuthMixin):
         return None
 
     # --- routes/automations.py -------------------------------------------------
+    def get_automation(self, automation_id):
+        return {"id": automation_id, "workspace_id": None}
+
     def list_automations(self, workspace_id=None):
         return []
 
@@ -185,6 +188,27 @@ def test_auth_required_once_users_exist(app_client):
     r = tc.get("/api/v1/devices")
     assert r.status_code == 401
     assert r.get_json() == {"error": "Authentication required"}
+
+
+def test_android_token_only_authenticates_agent_protocol(host):
+    host.configure_auth("", ["local-test-agent-token"])
+    host.create_user("admin", "pw", role="admin")
+    app = Flask(__name__)
+    transport = {"X-Agent-Token": "local-test-agent-token"}
+    reader = {"X-API-Key": host.create_api_key("survey reader", scopes=["agents:read"])["key"]}
+    for prefix in ("", "/api/v1"):
+        for path, method, headers, kind, code in (
+            ("/agent-device/test/commands", "GET", transport, "agent", 200),
+            ("/agent-device/test/command-history", "GET", transport, None, 401),
+            ("/agent-device/test/command-history", "GET", reader, "apikey", 200),
+            ("/agent-device/test/dispatch", "POST", reader, "apikey", 403),
+            ("/agent-device/test/rotate-key", "POST", transport, None, 401),
+            ("/agent-device/ota/rollouts", "POST", transport, None, 401),
+        ):
+            with app.test_request_context(prefix + path, method=method, headers=headers):
+                principal, error = authorize(host, request)
+                assert (error[1] if error else 200) == code
+                assert getattr(principal, "kind", None) == kind
 
 
 def test_read_key_reads_uniformly_but_cannot_write_or_cross_feature(app_client):

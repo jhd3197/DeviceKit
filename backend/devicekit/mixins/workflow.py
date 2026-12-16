@@ -6,13 +6,14 @@ The stored doc is tramo's ``WorkflowDoc``; execution is the Python engine in
 ``graph`` runs through the existing step loop, and the compat shim renders its steps
 as a straight-line doc for the editor without storing anything.
 
-``enqueue_run`` is the single funnel every trigger goes through (plan 22 part 4):
-manual today; webhook / cron / event call the same method with their trigger payload.
+Automatic triggers use the published snapshot. Manual runs use the saved draft.
+Both paths go through execute_automation before publishing a job.
 """
 import logging
-import threading
 import time
 import uuid
+from devicekit.services import graph_checkpoints, run_control, workflow_dependencies, workflow_screen
+from devicekit.services.run_outcomes import RunOutcome, TERMINAL
 
 from devicekit.db import session_scope
 from devicekit.jobs.service import JobService, ScheduledJobService
@@ -49,11 +50,15 @@ class WorkflowMixin:
         if not automation:
             return None
         graph = automation.get("graph")
+        from devicekit.services.template_catalog import fingerprint
+        revision = fingerprint(automation)
         if is_workflow_doc(graph):
-            return {"graph": graph, "derived": False}
-        return {"graph": linear_steps_to_doc(automation), "derived": True}
+            return {"graph": graph, "derived": False, "fingerprint": revision}
+        from devicekit.workflow.doc import identified_steps
+        return {"graph": linear_steps_to_doc(automation), "derived": True, "fingerprint": revision,
+                "steps": identified_steps(automation.get("steps") or [])}
 
-    def get_node_pack(self):
+    def get_node_pack(self, step_types=None):
         """tramo NodeDefinitions for every registered step type (core + extensions),
         plus the list of tramo builtins the Python engine executes. The editor folds
         this into its registry next to ``BUILTIN_NODES`` (plan 22 part 2)."""
@@ -63,31 +68,31 @@ class WorkflowMixin:
                 event_keys = [e["event_key"] for e in self.list_notification_events()]
             except Exception:
                 event_keys = None
-        return build_node_pack(self.get_step_types(), event_keys=event_keys)
+        return build_node_pack(self.get_step_types() if step_types is None else step_types, event_keys=event_keys)
 
     def validate_workflow_doc(self, doc):
         """Structural + Kahn validation (the backend authority behind
         ``POST /automations/<id>/validate``); mirrors ``@tramo/spec`` ``topoSort``."""
         return validate_doc(doc)
 
-    def save_automation_graph(self, automation_id, doc):
+    def save_automation_graph(self, automation_id, doc, expected=None):
         """Validate and store a WorkflowDoc on the automation. Raises ``ValueError``
         on an invalid doc; returns the updated automation dict."""
         check = validate_doc(doc)
         if not check["ok"]:
             raise ValueError("; ".join(check["errors"]))
+        from devicekit.workflow.ordered import editing_row
         meta = doc.get("meta")
         if isinstance(meta, dict):
-            meta.pop("shim", None)   # a saved doc is authoritative, not derived
+            doc = {**doc, "meta": {k: v for k, v in meta.items() if k != "shim"}}
         with session_scope() as s:
-            automation = s.get(Automation, automation_id)
+            automation = editing_row(s, automation_id, expected)
             if not automation:
                 return None
             automation.graph = doc
             automation.updated_at = time.time()
             s.flush()
             result = automation.to_dict()
-        self.sync_automation_triggers(automation_id, doc)
         logger.info(f"Saved workflow graph for automation {automation_id} "
                     f"({len(doc.get('nodes', []))} nodes)")
         return result
@@ -99,57 +104,8 @@ class WorkflowMixin:
                     trigger=None, self_heal=False):
         """Create a run for an automation and enqueue its job. Graph automations run
         on the workflow engine; linear ones fall through to ``execute_automation``."""
-        automation = self.get_automation(automation_id)
-        if not automation:
-            raise ValueError(f"Automation {automation_id} not found")
-        if is_workflow_doc(automation.get("graph")):
-            return self._enqueue_graph_run(automation, device_id, trigger_type,
-                                           trigger, self_heal=self_heal)
         return self.execute_automation(automation_id, device_id, self_heal=self_heal,
                                        trigger_type=trigger_type, trigger=trigger)
-
-    def _enqueue_graph_run(self, automation, device_id, trigger_type, trigger,
-                           self_heal=False):
-        doc = automation["graph"]
-        trigger_record = {"type": trigger_type}
-        if trigger is not None:
-            trigger_record["payload"] = trigger
-        run_record = {
-            "id": str(uuid.uuid4()),
-            "automation_id": automation["id"],
-            "automation_name": automation.get("name", ""),
-            "device_id": device_id,
-            "status": "queued",
-            "started_at": time.time(),
-            "finished_at": None,
-            "total_steps": len(doc.get("nodes", [])),
-            "completed_steps": 0,
-            "current_step_index": 0,
-            "step_results": [],
-            "error": None,
-            "self_heal": self_heal,
-            "kind": "graph",
-            "trigger": trigger_record,
-        }
-        self._save_run(run_record)
-
-        # The doc snapshot rides the payload so an edit between enqueue and execution
-        # doesn't change what this run does (same contract as linear runs).
-        job = JobService.enqueue(
-            "automation.run_graph",
-            payload={
-                "run_id": run_record["id"],
-                "automation_id": automation["id"],
-                "device_id": device_id,
-                "graph": doc,
-                "trigger": trigger_record,
-            },
-            max_attempts=1,
-            owner_type="automation_run",
-            owner_id=run_record["id"],
-        )
-        self._run_jobs[run_record["id"]] = job["id"]
-        return run_record
 
     # ------------------------------------------------------------------
     # Job handler — automation.run_graph (registered by JobsMixin)
@@ -163,46 +119,52 @@ class WorkflowMixin:
         if not run_id:
             return {"error": "missing run_id"}
 
-        run_record = self.get_automation_run(run_id)
+        run_record, claimed = run_control.claim(run_id, payload.get("continuation"))
         if not run_record:
             return {"skipped": "run record missing"}
-        if run_record.get("status") in ("cancelled", "failed", "completed"):
+        if not claimed:
             return {"skipped": run_record.get("status")}
 
-        cancel_event = threading.Event()
+        cancel_event = run_control.Cancellation(run_id)
         self._active_runs[run_id] = cancel_event
 
         try:
-            if device_id:
-                lock = self._device_run_lock(device_id)
-                with lock:
-                    result = self._run_graph(run_record, doc, device_id,
-                                             trigger_record, cancel_event)
-            else:
-                result = self._run_graph(run_record, doc, None,
-                                         trigger_record, cancel_event)
+            from devicekit.services import run_limits
+            with run_limits.using(run_record), workflow_screen.run_scope(self, run_record, cancel_event):
+                children = payload.get("children")
+                if children is None:
+                    # Legacy jobs have a parent snapshot only. Resolve once before their first step.
+                    parent = self.get_automation(run_record["automation_id"])
+                    if not parent and list(workflow_dependencies.references({"graph": doc})):
+                        raise ValueError("Cannot establish the workspace for this legacy workflow.")
+                    definitions = workflow_dependencies.collect({**(parent or {}), "graph": doc}, self.get_automation)
+                    children = workflow_dependencies.pin_actions(definitions)
+                result = self._run_graph(run_record, doc, device_id, trigger_record, cancel_event,
+                                         children, payload.get("ancestors") or [])
+        except graph_checkpoints.Suspended:
+            result = {"run_id":run_id, "status":"awaiting_approval"}
+        except RunOutcome as outcome:
+            outcome.finish(run_record)
+            self._save_run(run_record)
+            result = {"run_id": run_id, "status": run_record["status"]}
         except Exception as e:
             logger.error(f"Graph run {run_id} crashed: {e}")
-            run_record.update({"status": "failed", "finished_at": time.time(),
+            run_record.update({"status": "cancelled" if cancel_event.is_set() else "failed", "finished_at": time.time(),
                                "error": str(e)})
             self._save_run(run_record)
             self._notify_run_failed(run_record, run_record.get("current_step_index", 0),
                                     None, str(e))
-            result = {"run_id": run_id, "status": "failed"}
+            result = {"run_id": run_id, "status": run_record["status"]}
         finally:
             self._active_runs.pop(run_id, None)
-            self._run_jobs.pop(run_id, None)
         return result
 
-    def _run_graph(self, run_record, doc, device_id, trigger_record, cancel_event):
+    def _run_graph(self, run_record, doc, device_id, trigger_record, cancel_event, children, ancestors):
         run_id = run_record["id"]
         if cancel_event.is_set():
             run_record.update({"status": "cancelled", "finished_at": time.time()})
             self._save_run(run_record)
             return {"run_id": run_id, "status": "cancelled"}
-
-        run_record["status"] = "running"
-        self._save_run(run_record)
 
         engine = WorkflowEngine(
             self, doc,
@@ -212,7 +174,8 @@ class WorkflowMixin:
             run_id=run_id,
             # Seed the cross-automation cycle guard: call-flow / device-fan-out nodes
             # reject anything already on the stack, starting with this automation.
-            call_stack=[run_record.get("automation_id")],
+            children=children, depth=len(ancestors),
+            call_stack=[*ancestors, run_record.get("automation_id")],
         )
 
         def on_event(event):
@@ -220,7 +183,11 @@ class WorkflowMixin:
             # consume the stream unchanged (plan 22 phase 6 live run view).
             if hasattr(self, "broadcast"):
                 try:
-                    self.broadcast("automation_run", {"run_id": run_id, **event})
+                    data = {"run_id": run_id, **event}
+                    if hasattr(self, "broadcast_scoped"):
+                        self.broadcast_scoped("automation_run", data, run_record.get("owner_scope"))
+                    else:
+                        self.broadcast("automation_run", data)
                 except Exception:
                     pass
 
@@ -228,8 +195,7 @@ class WorkflowMixin:
             records = [engine.records[nid] for nid in
                        (n["id"] for n in doc.get("nodes", []))
                        if nid in engine.records]
-            terminal = [r for r in records if r["status"] in
-                        ("completed", "failed", "skipped")]
+            terminal = [r for r in records if r["status"] in TERMINAL]
             run_record["step_results"] = records
             run_record["completed_steps"] = sum(
                 1 for r in records if r["status"] == "completed")
@@ -238,6 +204,8 @@ class WorkflowMixin:
 
         engine.on_event = on_event
         engine.on_node_update = on_node_update
+        if run_record["trigger"].get("checkpoint_plan"):
+            graph_checkpoints.attach(engine,self,run_record,run_record["trigger"].get("resume_approval"))
 
         result = engine.run()
 
@@ -269,33 +237,6 @@ class WorkflowMixin:
     def _find_trigger_nodes(doc, node_type):
         return [n for n in (doc or {}).get("nodes", []) if n.get("type") == node_type]
 
-    def sync_automation_triggers(self, automation_id, doc):
-        """Reconcile trigger infrastructure with the saved doc: ensure/remove the cron
-        ScheduledJob and the webhook token, and invalidate the event-trigger index."""
-        # Cron — one plan-05 schedule per automation, keyed by name.
-        schedule_name = f"automation.cron.{automation_id}"
-        cron_nodes = self._find_trigger_nodes(doc, "cron-trigger")
-        if cron_nodes:
-            config = cron_nodes[0].get("config") or {}
-            expression = str(config.get("expression") or "").strip()
-            if expression:
-                ScheduledJobService.ensure(
-                    schedule_name, "automation.trigger.cron",
-                    cron=expression,
-                    payload={"automation_id": automation_id,
-                             "device_id": config.get("device_id")},
-                    owner_type="automation", owner_id=automation_id)
-            else:
-                ScheduledJobService.delete_by_name(schedule_name)
-        else:
-            ScheduledJobService.delete_by_name(schedule_name)
-
-        # Webhook — mint the token as soon as the doc declares the trigger, so the
-        # editor can show the URL immediately.
-        if self._find_trigger_nodes(doc, "webhook-trigger"):
-            self.ensure_webhook_token(automation_id)
-
-        WorkflowMixin._event_trigger_index_cache = None
 
     def _cleanup_automation_triggers(self, automation_id):
         """Called by delete_automation — drop the cron schedule + index entry."""
@@ -315,6 +256,11 @@ class WorkflowMixin:
             automation = s.get(Automation, automation_id)
             if not automation:
                 return None
+            if not automation.webhook_token:
+                from devicekit.services.activation import bind_manual_trigger
+                bind_manual_trigger(automation)
+                graph = automation.active_revision.get("graph") or {}
+                automation.hook_owner = "graph" if self._find_trigger_nodes(graph, "webhook-trigger") else "manual"
             if rotate or not automation.webhook_token:
                 automation.webhook_token = uuid.uuid4().hex
             return automation.webhook_token
@@ -329,7 +275,7 @@ class WorkflowMixin:
             automation = s.get(Automation, automation_id)
             if not automation:
                 return False
-            automation.webhook_token = None
+            automation.webhook_token = automation.hook_owner = None
         return True
 
     def handle_webhook_trigger(self, token, body=None, query=None, headers=None):
@@ -340,7 +286,8 @@ class WorkflowMixin:
             row = (s.query(Automation)
                    .filter(Automation.webhook_token == token)
                    .first())
-            automation_id = row.id if row else None
+            revision = row.active_revision if row and token else None
+            automation_id = row.id if revision else None
         if not automation_id:
             raise LookupError("Unknown webhook token")
         safe_headers = {k: v for k, v in (headers or {}).items()
@@ -351,7 +298,7 @@ class WorkflowMixin:
             device_id = body["device_id"]
         elif (query or {}).get("device_id"):
             device_id = query["device_id"]
-        return self.enqueue_run(automation_id, device_id=device_id,
+        return self.execute_automation(automation_id, device_id=device_id, snapshot=revision,
                                 trigger_type="webhook", trigger=payload)
 
     # ------------------------------------------------------------------
@@ -367,9 +314,18 @@ class WorkflowMixin:
             # The automation vanished — drop the orphaned schedule.
             ScheduledJobService.delete_by_name(f"automation.cron.{automation_id}")
             return {"skipped": "automation deleted"}
-        run = self.enqueue_run(automation_id, device_id=payload.get("device_id"),
-                               trigger_type="cron", trigger={"firedAt": time.time()})
-        return {"run_id": run["id"]}
+        from devicekit.services.activation import active, revision_hash
+        revision = active(automation_id)
+        if (not revision or not self._find_trigger_nodes(revision.get("graph") or {}, "cron-trigger")
+                or payload.get("revision", revision_hash(revision)) != revision_hash(revision)):
+            return {"skipped": "schedule retired or changed"}
+        from devicekit.services.schedule_occurrences import ScheduleOccurrence
+        now = time.time()
+        occurrence = ScheduleOccurrence(revision_hash(revision), payload.get("planned_at", now),
+                                        cron_job_id=job.get("id") or str(uuid.uuid4()), calendar=payload.get("calendar"))
+        run = self.execute_automation(automation_id, device_id=payload.get("device_id"), snapshot=revision,
+                                      trigger_type="cron", trigger={"firedAt": now}, occurrence=occurrence)
+        return {"run_id": run["id"]} if run else {"skipped": "schedule retired or changed"}
 
     # ------------------------------------------------------------------
     # Event trigger — plan-06 bus events start runs (dk.event-trigger nodes)
@@ -383,9 +339,9 @@ class WorkflowMixin:
             return cached
         index = {}
         with session_scope() as s:
-            rows = s.query(Automation.id, Automation.graph).filter(
-                Automation.graph.isnot(None)).all()
-        for automation_id, graph in rows:
+            rows = s.query(Automation.id, Automation.active_revision).all()
+        for automation_id, revision in rows:
+            graph = (revision or {}).get("graph")
             for node in self._find_trigger_nodes(graph or {}, "dk.event-trigger"):
                 config = node.get("config") or {}
                 event_key = str(config.get("event_key") or "").strip()
@@ -426,8 +382,17 @@ class WorkflowMixin:
                 cooled += 1
                 continue
             try:
-                run = self.enqueue_run(
-                    automation_id,
+                from devicekit.services.activation import active, triggers
+                revision = active(automation_id)
+                if event_key.startswith("automation.run."):
+                    from devicekit.services.run_reviews import owner_scope
+                    if job.get("visibility_scope") != owner_scope((revision or {}).get("workspace_id")):
+                        continue
+                if not any(n["type"] == "dk.event-trigger" and n["config"]["event_key"] == event_key
+                           for n in triggers(revision or {})):
+                    continue
+                run = self.execute_automation(
+                    automation_id, snapshot=revision,
                     device_id=data.get("device_id"),
                     trigger_type="event",
                     trigger={"event": event_key, "data": data})

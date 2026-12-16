@@ -18,6 +18,7 @@ the same message. No Redis, no RabbitMQ.
 """
 import logging
 import threading
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 from sqlalchemy import or_, func
@@ -143,8 +144,10 @@ class QueueBusService:
     # Messages
     # ------------------------------------------------------------------
     @classmethod
-    def send(cls, group_slug, queue_slug, payload, priority=0, delay_ms=0, max_attempts=None):
-        with session_scope() as s:
+    def send(cls, group_slug, queue_slug, payload, priority=0, delay_ms=0, max_attempts=None,
+             *, session=None):
+        """Use the producer's transaction when publishing alongside a durable record."""
+        with (nullcontext(session) if session is not None else session_scope()) as s:
             queue = cls._queue_row_or_raise(s, group_slug, queue_slug)
             visible_after = datetime.utcnow()
             if delay_ms:
@@ -167,11 +170,17 @@ class QueueBusService:
         double-claim on SQLite."""
         with _RECEIVE_LOCK:
             with session_scope() as s:
+                from devicekit.db import lock_for_edit
+                pending = s.query(QueueMessage)
+                if s.get_bind().dialect.name == "postgresql":
+                    pending = pending.with_for_update(skip_locked=True)
+                else:
+                    pending = lock_for_edit(s, pending)
                 queue = cls._queue_row_or_raise(s, group_slug, queue_slug)
                 now = datetime.utcnow()
                 invisible_until = now + timedelta(milliseconds=visibility_timeout_ms)
                 messages = (
-                    s.query(QueueMessage)
+                    pending
                     .filter(
                         QueueMessage.queue_id == queue.id,
                         QueueMessage.status == QueueMessage.STATUS_PENDING,
@@ -193,8 +202,8 @@ class QueueBusService:
                 return [m.to_dict() for m in messages]
 
     @classmethod
-    def complete(cls, group_slug, queue_slug, message_id):
-        with session_scope() as s:
+    def complete(cls, group_slug, queue_slug, message_id, *, session=None):
+        with (nullcontext(session) if session is not None else session_scope()) as s:
             message = cls._message_row_or_raise(s, group_slug, queue_slug, message_id)
             message.status = QueueMessage.STATUS_COMPLETED
             message.completed_at = datetime.utcnow()
@@ -203,8 +212,8 @@ class QueueBusService:
             return message.to_dict()
 
     @classmethod
-    def fail(cls, group_slug, queue_slug, message_id, error_message=None, requeue=False):
-        with session_scope() as s:
+    def fail(cls, group_slug, queue_slug, message_id, error_message=None, requeue=False, *, session=None):
+        with (nullcontext(session) if session is not None else session_scope()) as s:
             message = cls._message_row_or_raise(s, group_slug, queue_slug, message_id)
             if error_message:
                 stamp = f"[{datetime.utcnow().isoformat()}] {error_message}\n"
@@ -291,16 +300,12 @@ class QueueBusService:
             if not queue:
                 return 0
             now = datetime.utcnow()
-            stale = (s.query(QueueMessage)
-                     .filter(QueueMessage.queue_id == queue.id,
-                             QueueMessage.status == QueueMessage.STATUS_IN_FLIGHT,
-                             QueueMessage.invisible_until.isnot(None),
-                             QueueMessage.invisible_until <= now)
-                     .all())
-            for m in stale:
-                m.status = QueueMessage.STATUS_PENDING
-                m.invisible_until = None
-            return len(stale)
+            return (s.query(QueueMessage)
+                    .filter(QueueMessage.queue_id == queue.id,
+                            QueueMessage.status == QueueMessage.STATUS_IN_FLIGHT,
+                            QueueMessage.invisible_until <= now)
+                    .update({QueueMessage.status: QueueMessage.STATUS_PENDING,
+                             QueueMessage.invisible_until: None}, synchronize_session=False))
 
     # ------------------------------------------------------------------
     # Row helpers (operate on a caller-supplied session)

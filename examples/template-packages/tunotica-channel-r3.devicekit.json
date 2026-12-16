@@ -1,0 +1,40 @@
+{
+  "format": "devicekit-template/1",
+  "slug": "tunotica-channel",
+  "release": 3,
+  "recipe": {
+    "name": "Rehearse the Tunotica channel draft",
+    "inputs": {
+      "1.channel": {
+        "type": "text",
+        "required": false
+      }
+    },
+    "steps": [
+      {
+        "id": "s1",
+        "type": "whatsapp_post_channel",
+        "config": {
+          "dry_run": "yes",
+          "post_key": "piezas",
+          "channel": {
+            "$input": "1.channel"
+          }
+        }
+      }
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {
+    "whatsapp_post_channel": {
+      "slug": "devicekit-whatsapp",
+      "version": "1.4.0",
+      "permissions": [
+        "adb",
+        "device.control",
+        "network"
+      ]
+    }
+  }
+}

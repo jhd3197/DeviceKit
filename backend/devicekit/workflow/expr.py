@@ -70,7 +70,9 @@ class UnsafeExpressionError(ValueError):
 
 
 def _check_allowed(tree):
-    for node in ast.walk(tree):
+    for index, node in enumerate(ast.walk(tree)):
+        if index >= 1024:
+            raise UnsafeExpressionError("Expression exceeds the supported node count")
         if not isinstance(node, _ALLOWED_NODES):
             raise UnsafeExpressionError(
                 f"Disallowed syntax in expression: {type(node).__name__}")
@@ -138,16 +140,27 @@ class _Evaluator(ast.NodeVisitor):
         left, right = self.visit(node.left), self.visit(node.right)
         try:
             if isinstance(node.op, ast.Add):
+                if isinstance(left, (str, list, tuple)) and isinstance(right, type(left)):
+                    if len(left) + len(right) > 262144:
+                        return None
                 return left + right
             if isinstance(node.op, ast.Sub):
                 return left - right
             if isinstance(node.op, ast.Mult):
+                for value, count in ((left, right), (right, left)):
+                    if isinstance(value, (str, list, tuple)) and isinstance(count, int):
+                        if len(value) * count > 262144:
+                            return None
+                if isinstance(left, int) and isinstance(right, int) and left.bit_length() + right.bit_length() > 8192:
+                    return None
                 return left * right
             if isinstance(node.op, ast.Div):
                 return left / right
             if isinstance(node.op, ast.FloorDiv):
                 return left // right
             if isinstance(node.op, ast.Mod):
+                if isinstance(left, str):
+                    return None  # Workflow expressions use numeric remainder.
                 return left % right
         except Exception:
             return None
@@ -233,6 +246,8 @@ def safe_eval(expr, env=None, strict=False):
     if not src:
         return None
     try:
+        if len(src) > 16384:
+            raise UnsafeExpressionError("Expression exceeds the supported length")
         translated = _translate_js(src).strip()
         tree = ast.parse(translated, mode="eval")
         _check_allowed(tree)

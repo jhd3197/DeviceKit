@@ -1,0 +1,59 @@
+{
+  "format": "devicekit-template/1",
+  "slug": "reader-agent-status",
+  "release": 1,
+  "recipe": {
+    "name": "Check a Reader item through its paired agent",
+    "inputs": {
+      "1.account_id": {
+        "type": "reader-account",
+        "required": true
+      },
+      "1.link_id": {
+        "type": "agent-screen",
+        "required": true
+      },
+      "1.item_id": {
+        "type": "select",
+        "required": true,
+        "options": [
+          "field-notes",
+          "reading-list"
+        ]
+      },
+      "1.field": {
+        "type": "select",
+        "required": true,
+        "options": [
+          "saved",
+          "read"
+        ]
+      }
+    },
+    "steps": [
+      {
+        "id": "s1",
+        "type": "check_agent_reader_item",
+        "config": {
+          "account_id": {
+            "$input": "1.account_id"
+          },
+          "link_id": {
+            "$input": "1.link_id"
+          },
+          "item_id": {
+            "$input": "1.item_id"
+          },
+          "field": {
+            "$input": "1.field"
+          }
+        }
+      }
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {
+    "check_agent_reader_item": null
+  }
+}

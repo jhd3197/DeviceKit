@@ -11,6 +11,8 @@ per-feature write gate (users) or per-scope gate (``dk_`` keys, plan 21).
 Paths are version-stripped first, so the ``/api/v1`` mirror (plan 21) authorizes exactly like
 the bare mount — one decision function for both surfaces.
 """
+import re
+
 from devicekit.services.principal import feature_for_path
 from devicekit.services.scopes import scope_allows, scope_for_request, strip_version
 
@@ -19,6 +21,18 @@ from devicekit.services.scopes import scope_allows, scope_for_request, strip_ver
 PUBLIC_PATHS = ('/health', '/auth/login', '/auth/logout', '/auth/session')
 
 _WRITE_METHODS = ('POST', 'PUT', 'DELETE', 'PATCH')
+
+
+def agent_protocol(path, method):
+    """Only the Android client's wire protocol uses its machine credential."""
+    if method == "POST":
+        return (path in {"/agent-device/register", "/agent-device/state", "/agent-device/heartbeat",
+                         "/agent-device/event", "/agent-device/command-result", "/agent-device/enroll"}
+                or bool(re.fullmatch(r"/agent-device/[^/]+/update-status", path)))
+    if method in ("GET", "HEAD"):
+        return (path == "/agent-device/ota/pubkey" or bool(re.fullmatch(
+            r"/agent-device/(?:[^/]+/(?:commands|update-check)|enroll/[^/]+|ota/releases/[^/]+/apk)", path)))
+    return False
 
 
 def _is_public_invitation(path):
@@ -46,7 +60,7 @@ def authorize(client, request):
         return client.anonymous_principal(), None
 
     # Agent-device endpoints authenticate on the machine token, orthogonal to human RBAC.
-    if path.startswith('/agent-device/'):
+    if agent_protocol(path, request.method):
         token = request.headers.get('X-Agent-Token', '')
         if not client.validate_agent_token(token):
             return None, ({'error': 'Invalid agent token'}, 401)
@@ -72,6 +86,9 @@ def authorize(client, request):
     elif request.method in _WRITE_METHODS:
         feature = feature_for_path(path)
         if feature and not principal.can(feature, 'write'):
+            return principal, ({'error': 'Insufficient permissions'}, 403)
+    elif path.startswith(('/agent-device/', '/agent-devices')) or path == '/automations/phone-operations':
+        if not principal.can(feature_for_path(path), 'read'):
             return principal, ({'error': 'Insufficient permissions'}, 403)
 
     return principal, None

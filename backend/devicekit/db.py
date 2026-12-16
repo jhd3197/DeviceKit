@@ -12,7 +12,7 @@ URL is honored verbatim so the same models scale out.
 import logging
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,14 @@ def session_scope():
         raise
     finally:
         session.close()
+
+
+def lock_for_edit(session, query):
+    """Lock before reading a row used for a compare-and-save transaction."""
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(text("BEGIN IMMEDIATE"))
+        return query
+    return query.with_for_update()
 
 
 def reset():

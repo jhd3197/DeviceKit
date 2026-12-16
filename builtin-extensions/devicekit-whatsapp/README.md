@@ -10,6 +10,8 @@ app, so keep the volume to what a person would send: a daily post to people who 
 
 ## How a send works
 
+Version 1.5.0 checks the foreground app, exact channel header, channel-specific controls and a single visible composer before typing. A rehearsal repeats that check before clearing the draft. A destination change or duplicate matching channel row requires the operator to inspect the phone.
+
 1. Wake the screen; refuse if a lock screen is up (the taps cannot pass a PIN).
 2. Send WhatsApp to the background, then `am start` (new, cleared task) an
    `https://api.whatsapp.com/send?phone=<digits>&text=<encoded>` link aimed at the package, which
@@ -26,6 +28,12 @@ last chat, where the tab bar is hidden), taps the tab whose description is `Upda
 opens the channel by its exact name and types the message. If the channel has no row there, it
 looks in `Chats`, where WhatsApp announced that Channels move around 2026-12-20. Two rows with the
 name, or a chat that only shares it, are refused before anything is typed.
+
+Driver 1.1.0 refuses to type over an existing channel draft or an unreadable
+composer. A dry run checks the exact text before clearing and verifies the empty
+composer afterwards. If either check fails, inspect the phone. The driver
+refuses overlapping WhatsApp flows on the same phone. Keep the phone idle to
+avoid interference from other apps or manual input.
 
 After any refusal the phone goes back to its home screen. Everything before the Send tap is safe
 to retry. The version ceiling (`max_app_version`) keeps the
@@ -74,6 +82,13 @@ Start-ScheduledTask DeviceKit
 `Start-ScheduledTask DeviceKit` after. The PC must be on and logged in at the send time.
 
 ## Routes
+
+Version 1.2.0 adds the host-only workflow step `whatsapp_check_edition`. Select
+**Check Tunotica edition** from DeviceKit's template catalog and run it with
+the feed configured. It reports the expected day and source day in the
+publication time zone. A current feed declaring no edition skips the run.
+A stale, invalid or undated Tunotica edition blocks the run before the driver
+opens a channel. The channel rehearsal uses the same feed check.
 
 | Route | What it does |
 | --- | --- |

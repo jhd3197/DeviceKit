@@ -54,6 +54,10 @@ class JobsMixin:
             interrupted = JobService.reconcile_interrupted()
             reconciled_runs = self.reconcile_interrupted_runs() if hasattr(
                 self, "reconcile_interrupted_runs") else 0
+            from devicekit.services.workflow_screen import clear_interrupted
+            clear_interrupted()
+            if self._job_consumer is None and hasattr(self, "reconcile_agent_commands"):
+                self.reconcile_agent_commands()
             if interrupted or reconciled_runs:
                 logger.info("Reconciled %d interrupted job(s), %d run(s) after restart",
                             interrupted, reconciled_runs)
@@ -67,19 +71,23 @@ class JobsMixin:
             self._job_scheduler = JobScheduler(tick_seconds=15)
             self._job_scheduler.start()
 
-    def stop_job_workers(self):
-        if self._job_consumer is not None:
-            self._job_consumer.stop()
-            self._job_consumer = None
+    def stop_job_workers(self, *, wait=False):
         if self._job_scheduler is not None:
             self._job_scheduler.stop()
             self._job_scheduler = None
+        if self._job_consumer is not None:
+            self._job_consumer.stop(wait=wait)
+            self._job_consumer = None
 
     def _emit_job_event(self, event_type, job_dict):
         """Broadcast a job status transition on the existing SSE channel so the Jobs view (and
         any run view) updates live."""
         try:
-            self.broadcast("job", {"event": event_type, "job": job_dict})
+            data = {"event": event_type, "job": {key: job_dict.get(key) for key in ("id", "kind", "status")}}
+            if hasattr(self, "broadcast_scoped"):
+                self.broadcast_scoped("job", data, job_dict.get("visibility_scope"))
+            else:
+                self.broadcast("job", data)
         except Exception:
             pass
 
@@ -159,41 +167,41 @@ class JobsMixin:
             kind, payload=payload, max_attempts=max_attempts, priority=priority,
             delay_ms=delay_ms, owner_type=owner_type, owner_id=owner_id)
 
-    def get_job(self, job_id, include_payload=True):
-        return JobService.get(job_id, include_payload=include_payload)
+    def get_job(self, job_id, include_payload=True, *, scopes=None):
+        return JobService.get(job_id, include_payload=include_payload, scopes=scopes)
 
     def list_jobs(self, status=None, kind=None, owner_type=None, owner_id=None, q=None,
-                  limit=50, offset=0):
+                  limit=50, offset=0, *, scopes=None):
         return JobService.list(status=status, kind=kind, owner_type=owner_type,
-                               owner_id=owner_id, q=q, limit=limit, offset=offset)
+                               owner_id=owner_id, q=q, limit=limit, offset=offset, scopes=scopes)
 
-    def count_jobs(self, status=None, kind=None, owner_type=None, owner_id=None, q=None):
+    def count_jobs(self, status=None, kind=None, owner_type=None, owner_id=None, q=None, *, scopes=None):
         return JobService.count(status=status, kind=kind, owner_type=owner_type,
-                                owner_id=owner_id, q=q)
+                                owner_id=owner_id, q=q, scopes=scopes)
 
-    def retry_job(self, job_id):
-        return JobService.retry(job_id)
+    def retry_job(self, job_id, *, scopes=None):
+        return JobService.retry(job_id, scopes=scopes)
 
-    def cancel_job(self, job_id):
-        return JobService.cancel(job_id)
+    def cancel_job(self, job_id, *, scopes=None):
+        return JobService.cancel(job_id, scopes=scopes)
 
-    def job_stats(self):
-        return JobService.stats()
+    def job_stats(self, *, scopes=None):
+        return JobService.stats(scopes=scopes)
 
     # ------------------------------------------------------------------
     # Façade — scheduled jobs
     # ------------------------------------------------------------------
-    def list_scheduled_jobs(self, owner_type=None, owner_id=None):
-        return ScheduledJobService.list(owner_type=owner_type, owner_id=owner_id)
+    def list_scheduled_jobs(self, owner_type=None, owner_id=None, *, scopes=None):
+        return ScheduledJobService.list(owner_type=owner_type, owner_id=owner_id, scopes=scopes)
 
     def ensure_scheduled_job(self, name, kind, **kwargs):
         return ScheduledJobService.ensure(name, kind, **kwargs)
 
-    def run_scheduled_job_now(self, scheduled_job_id):
-        return ScheduledJobService.run_now(scheduled_job_id)
+    def run_scheduled_job_now(self, scheduled_job_id, *, scopes=None):
+        return ScheduledJobService.run_now(scheduled_job_id, scopes=scopes)
 
-    def set_scheduled_job_enabled(self, scheduled_job_id, enabled):
-        return ScheduledJobService.set_enabled(scheduled_job_id, enabled)
+    def set_scheduled_job_enabled(self, scheduled_job_id, enabled, *, scopes=None):
+        return ScheduledJobService.set_enabled(scheduled_job_id, enabled, scopes=scopes)
 
     def delete_scheduled_job(self, scheduled_job_id):
         return ScheduledJobService.delete(scheduled_job_id)

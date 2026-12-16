@@ -15,6 +15,8 @@ from contextlib import contextmanager
 
 from devicekit import __version__ as _DK_VERSION
 from devicekit import db as _db
+from devicekit.services.workflow_screen import external_screen, verified_effect
+from devicekit.services.run_outcomes import BlockRun, SkipRun
 from devicekit_sdk import permissions
 from devicekit_sdk.permissions import PermissionDenied
 
@@ -127,11 +129,13 @@ class _DeviceControl:
 
     def tap(self, x, y):
         require_permission(self._slug, "device.control")
-        return _host.click(x, y, self._device_id)
+        with external_screen(_host, self._device_id):
+            return _host.click(x, y, self._device_id)
 
     def press(self, key):
         require_permission(self._slug, "device.control")
-        return _host.press_action(key, self._device_id)
+        with external_screen(_host, self._device_id):
+            return _host.press_action(key, self._device_id)
 
     def screenshot(self):
         require_permission(self._slug, "device.control")
@@ -139,20 +143,23 @@ class _DeviceControl:
 
     def shell(self, command):
         require_permission(self._slug, "adb")
-        return _host.run_adb_command(f"shell {command}", device=self._device_id)
+        with external_screen(_host, self._device_id):
+            return _host.run_adb_command(f"shell {command}", device=self._device_id)
 
     def install_apk(self, apk_path):
         """Install (``adb install -r``) a local APK onto the device. Returns
         ``(success: bool, output: str)``. Requires ``adb`` — the app-driver provisioning
         primitive (plan 18)."""
         require_permission(self._slug, "adb")
-        return _host.install_apk(apk_path, device=self._device_id)
+        with external_screen(_host, self._device_id):
+            return _host.install_apk(apk_path, device=self._device_id)
 
     def uninstall_app(self, package):
         """Uninstall a package (``adb uninstall``). Requires ``adb``. Used by the gated
         ``reprovision`` remediation (uninstall + reinstall the pinned build)."""
         require_permission(self._slug, "adb")
-        return _host.run_adb_command(["uninstall", package], device=self._device_id)
+        with external_screen(_host, self._device_id):
+            return _host.run_adb_command(["uninstall", package], device=self._device_id)
 
     def app_version(self, package):
         """Return the installed ``versionName`` of ``package`` (via ``dumpsys package``), or
@@ -185,7 +192,12 @@ def device_control(slug, device_id):
 
 # ----------------------------------------------------------- contribution points
 def register_step_type(type_name, spec):
-    """Register an automation step type (tracked for teardown on disable/uninstall)."""
+    """Register a step with execute(client, config, device_id) and optional output_schema.
+
+    A closed JSON object schema accepts up to 64 named scalar fields, an explicit
+    required list and additionalProperties=False. Use a type list for nullable
+    measurements. A mismatched result blocks the run before the next step.
+    """
     _host.register_step_type(type_name, spec)
     if _current_slug is not None:
         _host._track_contribution(_current_slug, "step_types", type_name)
@@ -380,6 +392,7 @@ notify = _Notify()
 # the submodule sees a fully-populated devicekit_sdk namespace (it uses ``db``/``device_control``
 # lazily inside functions, so the partial-module cache during this import is safe).
 from devicekit_sdk import appdriver  # noqa: E402
+from devicekit_sdk.state_action import StateAction, Observation, LayoutChanged
 
 __all__ = [
     "set_host", "get_host", "devicekit_version",
@@ -389,5 +402,5 @@ __all__ = [
     "extension", "provides", "ExtensionUnavailable",
     "jobs", "notify",
     "permissions", "require_permission", "PermissionDenied",
-    "appdriver",
+    "appdriver", "BlockRun", "SkipRun", "verified_effect", "StateAction", "Observation", "LayoutChanged",
 ]

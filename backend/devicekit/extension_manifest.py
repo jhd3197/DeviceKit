@@ -210,10 +210,14 @@ def safe_extract_path(dest_root, rel_path):
     """
     if not rel_path:
         raise ValueError("empty path in archive")
-    normalized = rel_path.replace("\\", "/").lstrip("/")
-    if normalized.startswith("/") or ":" in normalized.split("/")[0]:
+    normalized = rel_path.replace("\\", "/")
+    from pathlib import PureWindowsPath
+    if normalized.startswith("//") or ":" in normalized:
         raise ValueError(f"absolute path in archive: {rel_path!r}")
-    if ".." in normalized.split("/"):
+    # Installed manifests historically accept a single leading slash as package-relative.
+    normalized = normalized.removeprefix("/")
+    if any(part in {"", ".", ".."} or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+           for part in normalized.split("/")):
         raise ValueError(f"path traversal in archive: {rel_path!r}")
     out = os.path.normpath(os.path.join(dest_root, normalized))
     root = os.path.normpath(dest_root) + os.sep

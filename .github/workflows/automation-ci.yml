@@ -1,0 +1,72 @@
+name: Automation tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  template-releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read the previous catalog
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.event.before != '0000000000000000000000000000000000000000')
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: .prior-template-catalog
+          sparse-checkout: examples/template-packages
+          persist-credentials: false
+      - name: Verify release immutability and pinned child packages
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import sys
+          catalog = Path("examples/template-packages")
+          previous = Path(".prior-template-catalog") / catalog
+          command = [sys.executable, "scripts/devicekit_host.py", "templates", "check", str(catalog)]
+          if any(previous.glob("*.devicekit.json")):
+              command.extend(["--baseline", str(previous)])
+          subprocess.run(command, check=True)
+  device-free:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt pytest
+      - name: Run the device-free backend suite
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: python -m pytest -q tests
+  portable-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r requirements.txt pytest
+      - name: Verify private file permissions, concurrent pairing and pinned HTTPS
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: python -m pytest -q tests/test_template_api.py -k public_kit_over_real_tls

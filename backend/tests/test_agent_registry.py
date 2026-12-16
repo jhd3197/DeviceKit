@@ -2,6 +2,7 @@
 (offline exactly once, no flap on reconnect), and the DeviceCommand audit trail."""
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from devicekit.mixins.agent_device import AgentDeviceMixin
 from devicekit.models import DeviceCommand
@@ -102,6 +103,52 @@ def test_dispatch_to_offline_device_fails_fast(fresh_db):
     row = c.send_device_command("ghost", "tap", timeout=1)
     assert row["status"] == DeviceCommand.STATUS_FAILED
     assert row["error"] == "AGENT_OFFLINE"
+    assert c.drain_outbound_commands("ghost") == []
+
+
+def test_only_current_recipient_can_acknowledge_a_polled_survey(fresh_db):
+    c = _Agent()
+    c.register_agent_device("reader-one", info={})
+    c.register_agent_device("reader-two", info={})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(c.send_device_command, "reader-one", "survey.storage", {}, 4)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            rows = c.list_device_commands(device_id="reader-one", status="running")
+            if rows:
+                break
+            time.sleep(.01)
+        key = rows[0]["id"]
+        assert not c.resolve_device_command(key, device_id="reader-one")
+        assert c.drain_outbound_commands("reader") == []
+        assert [r["id"] for r in c.drain_outbound_commands("reader-one")] == [key]
+        assert not c.resolve_device_command(key, device_id="reader-two")
+        assert c.resolve_device_command(key, result={"ok": True}, device_id="reader-one")
+        assert future.result()["status"] == "completed"
+    assert c.resolve_device_command(key, result={"late": True}, device_id="reader-one")
+    assert c.get_device_command(key)["result"] == {"ok": True}
+
+
+def test_hydrated_phones_require_a_fresh_connection(fresh_db):
+    c = _Agent()
+    c.register_agent_device("one", info={})
+    key = c.create_device_command("one", "survey.storage")
+    fresh = _Agent()
+    assert not fresh.find_agent_device("one")["online"]
+    assert fresh.reconcile_agent_commands() == 1
+    assert fresh.get_device_command(key)["error"] == "HOST_RESTARTED"
+    assert fresh.reconcile_agent_commands() == 0
+    assert fresh.drain_outbound_commands("one") == []
+
+
+def test_identical_reported_serials_do_not_select_an_arbitrary_installation(fresh_db):
+    c = _Agent()
+    c.register_agent_device("one", info={}, serial="board")
+    c.register_agent_device("two", info={}, serial="board")
+    assert c.find_agent_device("board") is None
+    assert c.find_agent_device("on") is None
+    c.register_agent_device("two", info={}, serial="different")
+    assert c.find_agent_device("board")["device_id"] == "one"
 
 
 def test_reaper_marks_offline_exactly_once_and_no_flap(fresh_db):

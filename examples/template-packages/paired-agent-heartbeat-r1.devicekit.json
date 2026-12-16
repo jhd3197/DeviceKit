@@ -1,0 +1,30 @@
+{
+  "format": "devicekit-template/1",
+  "slug": "paired-agent-heartbeat",
+  "release": 1,
+  "recipe": {
+    "name": "Check paired agent heartbeat",
+    "inputs": {
+      "1.link_id": {
+        "type": "agent-screen",
+        "required": true
+      }
+    },
+    "steps": [
+      {
+        "id": "s1",
+        "type": "check_paired_agent",
+        "config": {
+          "link_id": {
+            "$input": "1.link_id"
+          }
+        }
+      }
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {
+    "check_paired_agent": null
+  }
+}

@@ -1,0 +1,221 @@
+{
+  "worker-check": {
+    "version": "1.0.0",
+    "target": "Host",
+    "requires": [],
+    "inputs": {},
+    "automation": {
+      "name": "DeviceKit worker check",
+      "description": "Wait briefly to confirm the remote API, queue, worker and result polling are connected. Does not operate the phone.",
+      "tags": [
+        "diagnostics"
+      ],
+      "steps": [
+        {
+          "type": "wait",
+          "config": {
+            "delay": 250
+          }
+        }
+      ]
+    }
+  },
+  "tunotica-channel-dry-run": {
+    "version": "1.1.0",
+    "minimum_versions": {"devicekit-whatsapp": "1.5.0"},
+    "target": "WhatsApp Business",
+    "requires": [
+      "devicekit-whatsapp"
+    ],
+    "inputs": {},
+    "automation": {
+      "name": "Tunotica channel dry run",
+      "description": "Requires devicekit-whatsapp, a configured Tunotica feed, and a channel the selected phone can administer. When piezas is available, this run types it into the channel and clears it without sending. Save any existing draft first. Use an idle phone outside the daily send window.",
+      "tags": [
+        "tunotica",
+        "whatsapp",
+        "dry-run"
+      ],
+      "steps": [
+        {
+          "type": "whatsapp_post_channel",
+          "label": "Rehearse today's piezas in the configured channel",
+          "config": {
+            "post_key": "piezas",
+            "dry_run": "yes"
+          }
+        }
+      ]
+    }
+  },
+  "tunotica-edition-check": {
+    "version": "1.0.0",
+    "target": "Host",
+    "requires": ["devicekit-whatsapp"],
+    "minimum_versions": {"devicekit-whatsapp": "1.2.0"},
+    "inputs": {},
+    "automation": {
+      "name": "Check Tunotica edition",
+      "description": "Read the configured piezas feed and verify the source date in the publication time zone.",
+      "tags": ["tunotica", "feed"],
+      "steps": [{"type": "whatsapp_check_edition", "label": "Check today's edition", "config": {"post_key": "piezas"}}]
+    }
+  },
+  "capability-check": {
+    "version": "1.0.0",
+    "target": "Device agent",
+    "requires": [],
+    "inputs": {
+      "capability": {
+        "label": "Capability",
+        "type": "string",
+        "default": "accessibility",
+        "maxLength": 64
+      }
+    },
+    "automation": {
+      "name": "Device capability check",
+      "description": "Check that the agent on the selected device reports the capability you need. The run fails if the capability is missing.",
+      "tags": [
+        "diagnostics"
+      ],
+      "steps": [
+        {
+          "type": "require_capability",
+          "label": "Check the agent’s reported capabilities",
+          "config": {
+            "capability": {
+              "$input": "capability"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "device-health-report": {
+    "version": "1.0.0", "target": "Device screen", "requires": [], "inputs": {},
+    "automation": {
+      "name": "Phone health report",
+      "description": "Read the assigned Android phone's battery, temperature, free storage and screen readiness. Missing measurements appear as unavailable.",
+      "tags": ["diagnostics"],
+      "steps": [{"type": "device_health_report", "label": "Read phone health", "config": {}}]
+    }
+  },
+  "reader-saved-smoke": {
+    "version": "1.0.0", "target": "Device screen", "requires": [],
+    "inputs": {"item_id": {"label": "Reader item", "type": "choice", "options": ["field-notes", "reading-list"], "default": "field-notes"}},
+    "automation": {
+      "name": "Reader saved-item smoke test",
+      "description": "Open the selected Reader item and inspect its saved marker. An unsaved item blocks the check. You can add a schedule after assigning a phone.",
+      "tags": ["reader", "diagnostics"],
+      "steps": [{"type": "reader_check_saved", "label": "Verify the saved marker", "config": {"item_id": {"$input": "item_id"}}}]
+    }
+  },
+  "reader-save-item": {
+    "version": "1.0.0",
+    "target": "Device screen",
+    "requires": [],
+    "inputs": {
+      "item_id": {
+        "label": "Reader item",
+        "type": "choice",
+        "options": ["field-notes", "reading-list"],
+        "default": "field-notes"
+      }
+    },
+    "automation": {
+      "name": "Save Reader item",
+      "description": "Opens an item in the DeviceKit Reader Android sample. If it is unsaved, taps Save once and verifies the saved marker. Each run reports the item, its initial and final states, and the number of save taps.",
+      "tags": ["reader", "sample"],
+      "steps": [
+        {"type": "reader_ensure_saved", "label": "Ensure this item is saved", "config": {"item_id": {"$input": "item_id"}}}
+      ]
+    }
+  },
+  "screen-check": {
+    "version": "1.0.0",
+    "target": "Device screen",
+    "requires": [],
+    "inputs": {
+      "delay": {
+        "label": "Wait (ms)",
+        "type": "integer",
+        "default": 500,
+        "minimum": 1,
+        "maximum": 5000
+      },
+      "text": {
+        "label": "Expected text",
+        "type": "string",
+        "default": "Settings",
+        "maxLength": 256
+      }
+    },
+    "automation": {
+      "name": "Screen text check",
+      "description": "Wait for the current screen to settle, then look for an exact text match. Open the screen you want to test before running this workflow.",
+      "tags": [
+        "diagnostics"
+      ],
+      "graph": {
+        "version": 1,
+        "meta": {},
+        "nodes": [
+          {
+            "id": "start",
+            "type": "manual-trigger",
+            "label": "Start manually",
+            "position": {
+              "x": 40,
+              "y": 100
+            },
+            "config": {}
+          },
+          {
+            "id": "settle",
+            "type": "dk.wait",
+            "label": "Wait for the screen",
+            "position": {
+              "x": 340,
+              "y": 100
+            },
+            "config": {
+              "delay": {
+                "$input": "delay"
+              },
+              "critical": true
+            }
+          },
+          {
+            "id": "check",
+            "type": "dk.assert_element",
+            "label": "Find matching text",
+            "position": {
+              "x": 640,
+              "y": 100
+            },
+            "config": {
+              "by": "text",
+              "value": {
+                "$input": "text"
+              },
+              "critical": true
+            }
+          }
+        ],
+        "edges": [
+          {
+            "id": "a",
+            "source": "start",
+            "target": "settle"
+          },
+          {
+            "id": "b",
+            "source": "settle",
+            "target": "check"
+          }
+        ]
+      }
+    }
+  }
+}

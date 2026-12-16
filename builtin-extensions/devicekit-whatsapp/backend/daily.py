@@ -114,31 +114,41 @@ def _run(force, now):
     if not pending:
         return {"status": "done", "day": day, "post_key": key}
 
-    post = driver.pick_post(driver.fetch_feed(), key)
-    if not post.get("available") or not post.get("text"):
-        return {"status": "not_available", "day": day, "post_key": key,
-                "reason": post.get("reason") or "the feed says this post should not go out now"}
+    post, report = driver.read_edition(key, now=local_now)
+    if report["state"] not in ("current", "undated"):
+        status = "not_available" if report["state"] == "post_unavailable" else report["state"]
+        return {"status": status, "day": day, "post_key": key, "reason": report["message"]}
 
     device_id = driver.resolve_device()
     results = []
     for t in pending:
         version = ""
+        attempt = None
+        def reserve(app_version):
+            nonlocal attempt
+            attempt = models.reserve_submission(day, key, t["target"], name=t["name"],
+                                                device_id=device_id, app_version=app_version)
         try:
             if t["kind"] == "channel":
-                r = driver.post_channel(device_id, post["text"], channel=t["name"], dry=dry)
+                r = driver.post_channel(device_id, post["text"], channel=t["name"], dry=dry, before_send=reserve)
             else:
-                r = driver.send_direct(device_id, t["phone"], post["text"], dry=dry)
+                r = driver.send_direct(device_id, t["phone"], post["text"], dry=dry, before_send=reserve)
             version = r["version"]
             status, detail = ("dry_run" if r["dry_run"] else "sent"), "; ".join(r["steps"])
+        except models.AlreadySubmitted:
+            continue
         except adapters.SendUnverified as e:
             status, detail = "unverified", str(e)
             _notify_failure(day, key, t, status, detail)
         except Exception as e:  # noqa: BLE001 - one target must not stop the others
-            status, detail = "failed", str(e)
-            if not models.failed_before(day, key, t["target"]):
+            status, detail = ("unverified" if attempt else "failed"), str(e)
+            if attempt or not models.failed_before(day, key, t["target"]):
                 _notify_failure(day, key, t, status, detail)
-        models.record(day, key, t["target"], name=t["name"], status=status, detail=detail,
-                      device_id=device_id, app_version=version)
+        if attempt:
+            models.finish_submission(attempt, status, detail)
+        else:
+            models.record(day, key, t["target"], name=t["name"], status=status, detail=detail,
+                          device_id=device_id, app_version=version)
         results.append({"target": t["name"] or t["target"], "status": status, "detail": detail})
         if status == "unverified":
             break  # the phone is in an unknown state: stop until someone looks

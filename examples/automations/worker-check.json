@@ -1,0 +1,8 @@
+{
+  "name": "DeviceKit worker check",
+  "description": "Wait briefly to confirm the remote API, queue, worker and result polling are connected. Does not operate the phone.",
+  "tags": ["diagnostics"],
+  "steps": [
+    { "type": "wait", "config": { "delay": 250 } }
+  ]
+}

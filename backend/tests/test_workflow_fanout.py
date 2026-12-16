@@ -101,6 +101,9 @@ def test_fan_out_runs_branch_per_device(fresh_db):
         assert branch[0]["trigger"]["payload"]["parent_run_id"] == run["id"]
         all_branch_runs.append(branch[0]["id"])
     assert len(set(all_branch_runs)) == 3
+    from devicekit.services import run_limits
+    assert run_limits.usage(got)["used"] == {"branches": 3, "attempts": 5, "repairs": 0, "items": 0}
+    assert all(app.get_automation_run(branch)["budget_id"] == run["id"] for branch in all_branch_runs)
 
 
 def test_fan_out_collects_partial_failures(fresh_db):

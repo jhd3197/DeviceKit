@@ -52,14 +52,14 @@ def status():
 def preview():
     """What today's send would contain, from the feed. Touches no device."""
     try:
-        post = driver.pick_post(driver.fetch_feed(), request.args.get("post_key") or None)
+        post, report = driver.read_edition(request.args.get("post_key") or None)
     except (ValueError, LookupError) as e:
         return _err(str(e), 400)
     except Exception as e:  # noqa: BLE001
         return _err(f"feed error: {e}", 502)
     text = post.get("text") or ""
-    return jsonify({"key": post.get("key"), "available": bool(post.get("available")),
-                    "reason": post.get("reason"), "text": text, "chars": len(text)})
+    return jsonify({"key": post.get("key"), "available": report["state"] in ("current", "undated"),
+                    "reason": post.get("reason"), "edition": report, "text": text, "chars": len(text)})
 
 
 @bp.route("/send", methods=["POST"])
@@ -70,9 +70,9 @@ def send():
     try:
         text = data.get("text") or ""
         if not text.strip():
-            post = driver.pick_post(driver.fetch_feed(), data.get("post_key") or None)
-            if not post.get("available") or not post.get("text"):
-                return _err(f"post '{post.get('key')}' is not available: {post.get('reason')}", 409)
+            post, report = driver.read_edition(data.get("post_key") or None)
+            if report["state"] not in ("current", "undated"):
+                return _err(report["message"], 409, edition=report)
             text = post["text"]
         device_id = driver.resolve_device(data.get("device_id"))
         if data.get("channel"):

@@ -7,14 +7,40 @@ inspect per-channel delivery status. List envelopes follow the house convention
 Recipient is single-operator (``"default"``) in dev; the ``recipient`` query param is honored
 so multi-user can slot in without a route change.
 """
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 
 def make_blueprint(client, limiter):
     bp = Blueprint('notifications', __name__)
 
     def _recipient():
-        return request.args.get('recipient', 'default')
+        workspace = getattr(getattr(g, "principal", None), "workspace_id", None)
+        return request.args.get('recipient', "workspace:" + workspace if workspace else "default")
+
+    @bp.before_request
+    def protect_workspace_inbox():
+        principal = getattr(g, "principal", None)
+        workspace = getattr(principal, "workspace_id", None)
+        action = "read" if request.method in ("GET", "HEAD", "OPTIONS") else "write"
+        if principal and not principal.can("notifications", action):
+            return jsonify(error="Notification permission required."), 403
+        host_controls = {"notifications_channels_list", "notifications_channel_get",
+                         "notifications_channel_update", "notifications_channel_test", "notifications_digest_flush"}
+        if request.endpoint.rsplit(".", 1)[-1] in host_controls:
+            if workspace or (principal and not principal.can("settings", action)):
+                return jsonify(error="Host settings permission required."), 403
+        recipient = _recipient()
+        if (workspace and recipient != "workspace:" + workspace) or (
+                recipient.startswith("workspace:") and recipient != "workspace:" + (workspace or "")):
+            return jsonify(error="Unknown notification inbox."), 404
+        if (not workspace and principal and not principal.is_admin and
+                recipient not in {"default", principal.user_id}):
+            return jsonify(error="Unknown notification inbox."), 404
+        key = (request.view_args or {}).get("notification_id")
+        if key:
+            record = client.get_notification(key)
+            if not record or record.get("recipient") != recipient:
+                return jsonify(error="Notification not found."), 404
 
     # ── Read ──
     @bp.route('/notifications')

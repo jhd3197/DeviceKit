@@ -22,37 +22,43 @@ _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ALEMBIC_INI = os.path.join(_BACKEND_DIR, "alembic.ini")
 
 
-def _alembic_config():
+def _alembic_config(engine=None):
     from alembic.config import Config
 
     cfg = Config(_ALEMBIC_INI)
     # Point Alembic at the same URL the app uses, regardless of what alembic.ini says.
-    cfg.set_main_option("sqlalchemy.url", db.get_database_url())
+    url = (engine if engine is not None else db.get_engine()).url.render_as_string(hide_password=False)
+    cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     cfg.set_main_option("script_location", os.path.join(_BACKEND_DIR, "alembic"))
     return cfg
 
 
-def check_and_prepare():
+def check_and_prepare(engine=None):
     """Ensure the schema is present and current. Safe to call on every boot."""
-    engine = db.get_engine()
+    engine = engine if engine is not None else db.get_engine()
+    from devicekit import models  # register tables for this engine's create_all path
     try:
         from alembic import command
     except ImportError:
         # Alembic unavailable — fall back to a plain create_all so the app still runs.
         logger.warning("Alembic not installed; falling back to create_all()")
-        db.create_all()
+        db.Base.metadata.create_all(engine)
         return
 
     insp = inspect(engine)
     has_alembic = "alembic_version" in insp.get_table_names()
-    cfg = _alembic_config()
+    cfg = _alembic_config(engine)
 
     if has_alembic:
         logger.info("Applying database migrations (alembic upgrade head)")
-        command.upgrade(cfg, "head")
+        with engine.connect() as connection:
+            cfg.attributes["connection"] = connection
+            command.upgrade(cfg, "head")
     else:
         # Fresh or pre-Alembic DB: build the current schema, then stamp so Alembic
         # treats it as up to date.
         logger.info("Preparing database schema (create_all + stamp head)")
-        db.create_all()
-        command.stamp(cfg, "head")
+        db.Base.metadata.create_all(engine)
+        with engine.connect() as connection:
+            cfg.attributes["connection"] = connection
+            command.stamp(cfg, "head")

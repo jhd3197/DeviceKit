@@ -16,6 +16,8 @@ Deliberate limits (this is a single-process dev tool, not a cluster):
 """
 import logging
 import time
+from devicekit.services.run_outcomes import TERMINAL
+from devicekit.services import run_limits
 
 from devicekit.workflow.expr import safe_eval
 from devicekit.workflow.template import parse_maybe_json, render_template
@@ -78,6 +80,8 @@ def _resolve_devices(engine, node, inputs):
 
 
 def _exec_device_fan_out(engine, node, inputs):
+    from devicekit.services.workflow_screen import before_children
+    before_children()
     config = node.get("config") or {}
     client = engine.client
     if client is None or not hasattr(client, "enqueue_run"):
@@ -89,7 +93,8 @@ def _exec_device_fan_out(engine, node, inputs):
     if automation_id in engine.call_stack:
         return {"error": {"message": f"device-fan-out: cycle detected — automation "
                                      f"'{automation_id}' is already on the call stack"}}
-    if not client.get_automation(automation_id):
+    child = engine.child_automation(automation_id)
+    if not child:
         return {"error": {"message": f"device-fan-out: automation '{automation_id}' "
                                      f"not found"}}
 
@@ -100,6 +105,8 @@ def _exec_device_fan_out(engine, node, inputs):
     if len(device_ids) > MAX_FANOUT_DEVICES:
         return {"error": {"message": f"device-fan-out: {len(device_ids)} devices is over "
                                      f"the bound of {MAX_FANOUT_DEVICES}"}}
+    device_ids = list(dict.fromkeys(device_ids))
+    run_limits.consume("branches", len(device_ids))
 
     raw_inputs = config.get("inputs")
     if isinstance(raw_inputs, str):
@@ -131,64 +138,70 @@ def _exec_device_fan_out(engine, node, inputs):
     cancelled = False
 
     def _dispatch(device_id):
-        trigger = {"parent_run_id": engine.run_id, "device_id": device_id,
-                   **branch_inputs}
-        run = client.enqueue_run(automation_id, device_id=device_id,
-                                 trigger_type="fanout", trigger=trigger)
+        trigger = {**branch_inputs, "parent_run_id": engine.run_id, "device_id": device_id}
+        if engine.children is None:
+            run = client.enqueue_run(automation_id, device_id=device_id, trigger_type="fanout", trigger=trigger)
+        else:
+            from devicekit.services.workflow_screen import child_target
+            from devicekit.workflow.engine import MAX_CALL_DEPTH
+            if engine.depth + 1 >= MAX_CALL_DEPTH:
+                raise ValueError("Fan-out exceeded the workflow nesting limit.")
+            child = engine.child_automation(automation_id)
+            target = child_target(child, device_id)
+            budget = run_limits.current()
+            run = client._queue_snapshot(child, target, "fanout", trigger, False,
+                                         engine.children, engine.call_stack,
+                                         parent_budget=budget["root_id"] if budget else None)
         pending[device_id] = (run["id"], time.time())
 
-    while queue or pending:
-        if engine.cancel_event.is_set():
-            cancelled = True
-            break
-        while queue and len(pending) < concurrency:
-            device_id = queue.pop(0)
-            try:
-                _dispatch(device_id)
-            except Exception as e:
-                results[device_id] = {"status": "failed", "error": str(e),
-                                      "run_id": None}
-        for device_id in list(pending):
-            run_id, started = pending[device_id]
-            run = client.get_automation_run(run_id) or {}
-            status = run.get("status")
-            if status in ("completed", "failed", "cancelled"):
-                results[device_id] = {
-                    "status": status,
-                    "run_id": run_id,
-                    "completed_steps": run.get("completed_steps"),
-                    "error": run.get("error"),
-                }
-                del pending[device_id]
-            elif time.time() - started > timeout_s:
-                try:
-                    client.cancel_automation_run(run_id)
-                except Exception:
-                    pass
-                results[device_id] = {"status": "timeout", "run_id": run_id,
-                                      "error": f"no result within {timeout_s:.0f}s"}
-                del pending[device_id]
-        if pending:
-            if engine.cancel_event.wait(POLL_INTERVAL):
+    try:
+        while queue or pending:
+            if engine.cancel_event.is_set():
                 cancelled = True
                 break
-
-    if cancelled:
+            while queue and len(pending) < concurrency:
+                run_limits.check_deadline()
+                device_id = queue.pop(0)
+                try:
+                    _dispatch(device_id)
+                except Exception as e:
+                    results[device_id] = {"status": "failed", "error": str(e), "run_id": None}
+            for device_id in list(pending):
+                run_id, started = pending[device_id]
+                run = client.get_automation_run(run_id) or {}
+                status = run.get("status")
+                if status in TERMINAL:
+                    results[device_id] = {
+                        "status": status, "run_id": run_id, "completed_steps": run.get("completed_steps"),
+                        "error": run.get("error") or ((run.get("trigger") or {}).get("outcome") or {}).get("message"),
+                    }
+                    del pending[device_id]
+                elif time.time() - started > timeout_s:
+                    client.cancel_automation_run(run_id)
+                    results[device_id] = {"status": "timeout", "run_id": run_id,
+                                          "error": f"no result within {timeout_s:.0f}s"}
+                    del pending[device_id]
+            if pending and engine.cancel_event.wait(POLL_INTERVAL):
+                cancelled = True
+                break
+    finally:
         for device_id, (run_id, _) in pending.items():
             try:
                 client.cancel_automation_run(run_id)
             except Exception:
-                pass
+                logger.exception("Could not cancel unfinished device branch %s", run_id)
             results[device_id] = {"status": "cancelled", "run_id": run_id,
                                   "error": "parent run cancelled"}
+    if cancelled:
         for device_id in queue:
             results[device_id] = {"status": "cancelled", "run_id": None,
                                   "error": "parent run cancelled"}
 
     succeeded = sum(1 for r in results.values() if r["status"] == "completed")
-    failed = len(results) - succeeded
+    skipped = sum(1 for r in results.values() if r["status"] == "skipped")
+    failed = len(results) - succeeded - skipped
     summary = {"results": results, "devices": len(results),
-               "succeeded": succeeded, "failed": failed}
+               "succeeded": succeeded, "skipped": skipped, "failed": failed}
     if failed:
         return {"error": {"message": f"{failed}/{len(results)} device branch(es) did "
                                      f"not complete", **summary}}

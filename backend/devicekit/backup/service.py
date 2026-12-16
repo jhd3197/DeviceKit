@@ -15,6 +15,7 @@ import sqlite3
 import tarfile
 import tempfile
 import platform
+from pathlib import Path
 
 
 def _sha256_file(path):
@@ -34,7 +35,7 @@ def _sqlite_path_from_url(database_url):
 
 def _snapshot_sqlite(src_path, dst_path):
     """Consistent snapshot of a live SQLite DB via the online backup API."""
-    src = sqlite3.connect(src_path)
+    src = sqlite3.connect(Path(src_path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         dst = sqlite3.connect(dst_path)
         try:
@@ -66,7 +67,7 @@ def create_backup(database_url, backups_dir, config_snapshot=None, chain_prev=No
     """
     db_path = _sqlite_path_from_url(database_url)
     if not db_path or not os.path.exists(db_path):
-        raise ValueError(f"backup supports a local SQLite DB only (got {database_url!r})")
+        raise ValueError("Backup requires an existing local SQLite database.")
 
     backup_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
     out_dir = os.path.join(backups_dir, backup_id)

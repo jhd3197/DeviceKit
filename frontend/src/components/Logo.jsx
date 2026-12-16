@@ -16,7 +16,7 @@
 import { useId } from 'react'
 import { useBrand } from '../brand'
 
-export default function Logo({ size = 64, className = '' }) {
+export default function Logo({ size = 64, className = '', useDefault = false }) {
   const rawId = useId()
   const gradId = `dkBrandGradient-${rawId.replace(/:/g, '')}`
   const fill = `url(#${gradId})`
@@ -24,7 +24,7 @@ export default function Logo({ size = 64, className = '' }) {
   // White-label (plan 28): a saved logo data-URI replaces the brand mark everywhere Logo
   // renders (sidebar, login, About). Empty => the default purple-phone SVG below.
   const { logo } = useBrand()
-  if (logo) {
+  if (logo && !useDefault) {
     return (
       <img
         src={logo}

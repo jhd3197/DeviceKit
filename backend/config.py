@@ -1,7 +1,8 @@
 import os
 from dotenv import load_dotenv
 
-load_dotenv()
+if os.environ.get("DEVICEKIT_MANAGED_HOST") != "1":
+    load_dotenv()
 
 # API
 API_PORT = int(os.getenv("API_PORT", 7317))

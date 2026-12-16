@@ -5,11 +5,39 @@ redacted to booleans); ``PUT /settings`` merges a flat ``{key: value}`` map and 
 refreshed object. The pre-existing in-memory ``/config`` blueprint is left untouched for
 backward compatibility; ``/settings`` is the durable, schema-backed store.
 """
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 
 def make_blueprint(client, limiter):
     bp = Blueprint('settings', __name__)
+
+    @bp.route('/settings/template-access', methods=['GET', 'POST'])
+    def template_access():
+        """Inspect remote template grants or restrict an existing client's access."""
+        import template_policy
+        principal = getattr(g, 'principal', None)
+        if (not getattr(principal, 'is_admin', False) or
+                getattr(principal, 'kind', '') not in ('user', 'solo', 'legacy')):
+            return jsonify(error="A host administrator is required."), 403
+        try:
+            if request.method == 'GET':
+                result = template_policy.inspect()
+            else:
+                data = request.get_json(silent=True)
+                if not isinstance(data, dict):
+                    return jsonify(error="Expected a reviewed access change."), 400
+                result = template_policy.restrict(data, getattr(principal, 'username', None) or principal.kind)
+        except template_policy.PolicyChanged as exc:
+            return jsonify(error=str(exc)), 409
+        except LookupError:
+            return jsonify(error="Unknown client or invalid host policy."), 404
+        except (FileNotFoundError, PermissionError):
+            return jsonify(error="The local template policy is unavailable."), 409
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        response = jsonify(result)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
 
     @bp.route('/settings')
     def settings_get():
