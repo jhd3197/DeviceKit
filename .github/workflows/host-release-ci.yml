@@ -54,6 +54,18 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "VERSION=$version" >> $env:GITHUB_ENV
           "PACKAGE=DeviceKit-Windows-$version" >> $env:GITHUB_ENV
+      - name: Use a canonical temp folder for Windows installation tests
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          # Windows can expose a short profile alias in TEMP. Template checks
+          # deliberately reject paths that resolve to a different directory.
+          root = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "dk"
+          root.mkdir(exist_ok=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              for name in ("TEMP", "TMP", "TMPDIR"):
+                  print(f"{name}={root}", file=env)
       - name: Build and verify the offline Windows distribution
         run: |
           python scripts/devicekit_host.py templates check examples/template-packages
