@@ -1,34 +1,34 @@
-// Shared form primitives for the Settings panes (plan 12). Keeps every pane visually
-// consistent — a labelled row with help text, wrapping inputs/selects/toggles/buttons in
-// the DeviceKit dark theme.
-import React from 'react'
+import React, { useEffect, useRef } from 'react'
+import { useBlocker } from 'react-router-dom'
+import { Check, CircleDot } from 'lucide-react'
 
-// A labelled section container for one pane.
 export function Pane({ title, description, children }) {
+  const content = React.Children.toArray(children)
+  const footer = content.find(child => child.type === SaveBar)
   return (
-    <div className="max-w-2xl">
-      <div className="mb-6">
-        <h2 className="text-lg font-bold tracking-tight">{title}</h2>
-        {description && <p className="text-xs text-zinc-500 mt-1">{description}</p>}
+    <section className="settings-pane" aria-labelledby="settings-title">
+      <div className="settings-scroll">
+        <div className="settings-inner">
+          <header className="mb-7">
+            <h2 id="settings-title" className="text-2xl font-semibold tracking-tight text-strong">{title}</h2>
+            {description && <p className="mt-1.5 text-sm text-secondary">{description}</p>}
+          </header>
+          <div className="space-y-6">{content.filter(child => child !== footer)}</div>
+        </div>
       </div>
-      <div className="space-y-6">{children}</div>
-    </div>
+      {footer}
+    </section>
   )
 }
 
-// A single labelled field row: label + optional help on the left, control on the right.
-// `register` (optional) is a props object from useSettingFocus — spread it BEFORE className so
-// the deep-link ref/data-setting-id land on the root div without clobbering styles.
 export function Field({ label, help, htmlFor, children, register }) {
   return (
-    <div {...register} className="grid grid-cols-[1fr_auto] gap-4 items-start">
+    <div {...register} className="settings-field">
       <div>
-        <label htmlFor={htmlFor} className="text-sm font-medium text-zinc-200 block">
-          {label}
-        </label>
-        {help && <p className="text-xs text-zinc-500 mt-0.5 max-w-sm">{help}</p>}
+        <label htmlFor={htmlFor} className="text-sm font-medium text-strong block">{label}</label>
+        {help && <p className="text-[13px] leading-5 text-secondary mt-1 max-w-sm">{help}</p>}
       </div>
-      <div className="min-w-[14rem] flex justify-end">{children}</div>
+      <div className="settings-control">{children}</div>
     </div>
   )
 }
@@ -51,7 +51,7 @@ export function NumberInput({ id, value, onChange, min, max, step = 1, suffix })
     <div className="flex items-center gap-2">
       <input
         id={id}
-        type="number"
+        type="number" required
         value={value ?? ''}
         min={min}
         max={max}
@@ -64,9 +64,10 @@ export function NumberInput({ id, value, onChange, min, max, step = 1, suffix })
   )
 }
 
-export function Select({ id, value, onChange, options }) {
+export function Select({ id, value, onChange, options, disabled }) {
   return (
     <select
+      disabled={disabled}
       id={id}
       value={value ?? ''}
       onChange={(e) => onChange(e.target.value)}
@@ -103,28 +104,63 @@ export function Toggle({ id, checked, onChange }) {
   )
 }
 
-// A footer save bar shown when a pane has unsaved edits.
-export function SaveBar({ dirty, saving, onSave, onReset, savedAt }) {
+function LeaveDialog({ blocker, saving }) {
+  const ref = useRef(null)
+  useEffect(() => {
+    const dialog = ref.current
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
   return (
-    <div className="flex items-center gap-3 pt-4 mt-2 border-t border-main">
-      <button
-        type="button"
-        disabled={!dirty || saving}
-        onClick={onSave}
-        className="bg-white text-black text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-40 disabled:cursor-not-allowed hover:bg-zinc-200 transition-colors"
-      >
-        {saving ? 'Saving…' : 'Save changes'}
-      </button>
-      {dirty && (
-        <button
-          type="button"
-          onClick={onReset}
-          className="text-sm text-zinc-400 hover:text-strong px-2 py-2"
-        >
-          Discard
-        </button>
-      )}
-      {!dirty && savedAt && <span className="text-xs text-emerald-400">Saved</span>}
-    </div>
+    <dialog ref={ref} className="settings-dialog" aria-labelledby="leave-title"
+      onCancel={e => { e.preventDefault(); blocker.reset() }}>
+      <h3 id="leave-title" className="font-semibold text-base">{saving ? 'Saving changes…' : 'Discard unsaved changes?'}</h3>
+      <p className="text-sm text-secondary mt-2">{saving ? 'Wait for the save to finish before leaving.' : 'Your edits in this section will be lost.'}</p>
+      <div className="mt-6 flex gap-2 justify-end">
+        <button className="settings-button" onClick={blocker.reset}>Stay</button>
+        {!saving && <button className="settings-button text-err" onClick={blocker.proceed}>Discard and leave</button>}
+      </div>
+    </dialog>
+  )
+}
+
+export function SaveBar({ dirty, saving, onSave, onReset, savedAt, error }) {
+  const ref = useRef(null)
+  const blocker = useBlocker(({ currentLocation, nextLocation }) =>
+    dirty && currentLocation.pathname !== nextLocation.pathname
+  )
+  useEffect(() => {
+    if (!dirty) return
+    const warn = e => { e.preventDefault(); e.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty])
+  useEffect(() => {
+    if (blocker.state === 'blocked' && !dirty) blocker.proceed()
+  }, [blocker, dirty])
+
+  function submit() {
+    const invalid = ref.current.closest('.settings-pane').querySelector('input:invalid')
+    if (invalid) return invalid.reportValidity()
+    onSave()
+  }
+
+  return (
+    <footer ref={ref} className="settings-footer">
+      <div className="settings-inner">
+        {error && <p role="alert" className="text-err text-sm mb-2">{error}</p>}
+        <div className="settings-actions">
+          <span role="status" className="mr-auto flex items-center gap-2 text-[13px]">
+            {dirty ? <CircleDot size={15} className="text-accent" /> : <Check size={16} className="text-ok" />}
+            {saving ? 'Saving…' : dirty ? 'Unsaved changes' : savedAt ? 'Changes saved' : 'All changes saved'}
+          </span>
+          {dirty && <button type="button" className="settings-button" disabled={saving} onClick={onReset}>Discard</button>}
+          <button type="button" className="settings-button primary" disabled={!dirty || saving} onClick={submit}>
+            {saving ? 'Saving…' : 'Save changes'}
+          </button>
+        </div>
+      </div>
+      {blocker.state === 'blocked' && <LeaveDialog blocker={blocker} saving={saving} />}
+    </footer>
   )
 }

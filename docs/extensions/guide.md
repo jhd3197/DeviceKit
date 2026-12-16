@@ -378,7 +378,11 @@ under `backend/…`):
 "automation_templates": ["automations/otp-login.json"]
 ```
 
-Each file is an exported automation (`{name, description, steps, tags}`). At activation the
+Each file is an exported automation with `name`, `description`, `tags` and
+linear `steps` or a visual `graph`. Manual graphs are validated and preserved.
+Invalid graphs and templates declaring cron, webhook or event triggers are
+skipped with a warning. Add automatic triggers in the editor after review.
+At activation the
 host seeds it as a real automation tagged `ext:<slug>` for provenance — **idempotently** (safe
 on every boot/enable; it won't duplicate), left in place on disable, and **removed on
 uninstall**. Great for shipping a ready-made flow users can run or fork (the browser pack ships

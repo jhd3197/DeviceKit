@@ -9,6 +9,7 @@ device is enrolled; unenrolled/legacy agents keep working unless
 """
 import time
 import logging
+from devicekit.agent_identity import registration_id
 
 from flask import Blueprint, jsonify, request
 
@@ -27,9 +28,6 @@ def _device_name(client, device_id):
 
 
 def _client_ip():
-    fwd = request.headers.get('X-Forwarded-For', '')
-    if fwd:
-        return fwd.split(',')[0].strip()
     return request.remote_addr
 
 
@@ -49,7 +47,9 @@ def make_blueprint(client, limiter):
         except Exception:
             AGENT_ENROLLMENT_REQUIRED = False
 
-        creds = client.get_agent_secret(device_id) if device_id else None
+        if not isinstance(device_id, str) or not 0 < len(device_id) <= 201:
+            return jsonify(error="A device ID is required."), 400
+        creds = client.get_agent_secret(device_id)
         enrolled = bool(creds and creds.get('secret'))
         if not enrolled:
             if AGENT_ENROLLMENT_REQUIRED:
@@ -67,23 +67,16 @@ def make_blueprint(client, limiter):
     @bp.route('/agent-device/register', methods=['POST'])
     def agent_device_register():
         data = request.get_json(silent=True) or {}
-        model = data.get('model', 'unknown')
-        manufacturer = data.get('manufacturer', 'unknown')
-        device_id = f"{manufacturer}_{model}".replace(' ', '_')
+        try:
+            device_id = registration_id(data)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         serial = data.get('serial')
         capabilities = data.get('capabilities') or {}
 
-        try:
-            from config import AGENT_ENROLLMENT_REQUIRED
-        except Exception:
-            AGENT_ENROLLMENT_REQUIRED = False
-        if AGENT_ENROLLMENT_REQUIRED:
-            creds = client.get_agent_secret(device_id)
-            if not (creds and creds.get('secret')):
-                return jsonify({'error': 'device not enrolled; pair first'}), 403
-            auth_err = _require_agent_auth(device_id)
-            if auth_err:
-                return auth_err
+        auth_err = _require_agent_auth(device_id)
+        if auth_err:
+            return auth_err
 
         result = client.register_agent_device(
             device_id, info=data, serial=serial, ip=_client_ip(),
@@ -218,11 +211,16 @@ def make_blueprint(client, limiter):
     @bp.route('/agent-device/event', methods=['POST'])
     def agent_device_event():
         data = request.get_json(silent=True) or {}
+        device_id = data.get('device_id') if isinstance(data, dict) else None
+        auth_err = _require_agent_auth(device_id)
+        if auth_err:
+            return auth_err
+        if device_id not in client._agent_device_states:
+            return jsonify(error="Register this installation before sending events."), 409
         client._agent_device_events.append(data)
         # Keep last 500 events
         if len(client._agent_device_events) > 500:
             client._agent_device_events.pop(0)
-        device_id = data.get('device_id', 'unknown')
         event_type = data.get('event', 'unknown')
         logger.info(f"Agent device event: {device_id} -> {event_type}")
         client.broadcast('device_event', data)
@@ -242,14 +240,16 @@ def make_blueprint(client, limiter):
         """Agent posts the result of a dispatched command back to the waiting caller."""
         data = request.get_json(silent=True) or {}
         device_id = data.get('device_id')
+        if not isinstance(device_id, str) or not device_id:
+            return jsonify(error="device_id required"), 400
         auth_err = _require_agent_auth(device_id)
         if auth_err:
             return auth_err
         command_id = data.get('command_id') or data.get('id')
-        if not command_id:
+        if not isinstance(command_id, str) or not command_id:
             return jsonify({'error': 'command_id required'}), 400
         ok = client.resolve_device_command(
-            command_id, result=data.get('result'), error=data.get('error'))
+            command_id, result=data.get('result'), error=data.get('error'), device_id=device_id)
         if not ok:
             return jsonify({'error': 'unknown command'}), 404
         return jsonify({'status': 'ok'})
@@ -262,9 +262,12 @@ def make_blueprint(client, limiter):
         command = data.get('command')
         if not command:
             return jsonify({'error': 'command required'}), 400
-        row = client.send_device_command(
-            device_id, command, args=data.get('args') or {},
-            timeout=data.get('timeout'), source=data.get('source', 'api'))
+        try:
+            row = client.send_device_command(
+                device_id, command, args=data.get('args') or {},
+                timeout=data.get('timeout'), source=data.get('source', 'api'))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         code = 200 if row and row['status'] == 'completed' else 202
         return jsonify(row), code
 
@@ -368,7 +371,12 @@ def make_blueprint(client, limiter):
     def agent_device_enroll():
         """Agent starts enrollment; receives a pairing code to display for an operator."""
         data = request.get_json(silent=True) or {}
-        result = client.enroll_agent(data, serial=data.get('serial'), ip=_client_ip())
+        if not isinstance(data, dict):
+            return jsonify(error="Expected Android installation information."), 400
+        try:
+            result = client.enroll_agent(data, serial=data.get('serial'), ip=_client_ip())
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         return jsonify(result)
 
     @bp.route('/agent-device/enroll/<pairing_id>')

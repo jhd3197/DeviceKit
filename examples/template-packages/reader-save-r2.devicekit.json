@@ -1,0 +1,99 @@
+{
+  "format": "devicekit-template/4",
+  "slug": "reader-save",
+  "release": 2,
+  "recipe": {
+    "name": "Save Reader item",
+    "inputs": {
+      "1.item_id": {
+        "type": "select",
+        "required": true,
+        "options": [
+          "field-notes",
+          "reading-list"
+        ]
+      }
+    },
+    "steps": [
+      {
+        "id": "s1",
+        "type": "reader_ensure_saved",
+        "config": {
+          "item_id": {
+            "$input": "1.item_id"
+          }
+        }
+      }
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {
+    "reader_ensure_saved": null
+  },
+  "cases": [
+    {
+      "name": "Already saved",
+      "scenario": {
+        "samples": {
+          "s1": {
+            "ports": {
+              "out": {
+                "before": "saved",
+                "after": "saved",
+                "save_taps": 0
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "completed",
+        "nodes": {
+          "trigger": "e0a8165dd5a580d9a9a26e14a9db3bc3b17aff9e8f15e57cabe80db5c827d618",
+          "s1": "33fe652fd3a3881bf87dca8d28c5000e9bc35ba1ffc451483ec896608fcfd542"
+        }
+      }
+    },
+    {
+      "name": "Saved on first attempt",
+      "scenario": {
+        "samples": {
+          "s1": {
+            "ports": {
+              "out": {
+                "before": "unsaved",
+                "after": "saved",
+                "save_taps": 1
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "completed",
+        "nodes": {
+          "trigger": "e0a8165dd5a580d9a9a26e14a9db3bc3b17aff9e8f15e57cabe80db5c827d618",
+          "s1": "e27e1bc4ec26a9ef05e939d8327cf755dedcffe88a6a69ed7867f907dd4cbc66"
+        }
+      }
+    },
+    {
+      "name": "Sign-in required",
+      "scenario": {
+        "samples": {
+          "s1": {
+            "error": "sample:sign-in required"
+          }
+        }
+      },
+      "expected": {
+        "status": "failed",
+        "nodes": {
+          "trigger": "e0a8165dd5a580d9a9a26e14a9db3bc3b17aff9e8f15e57cabe80db5c827d618",
+          "s1": "ce7801ab5f50093bf1a88897cb7438c3d2cf9315b1c21aabe34c6e26b6243509"
+        }
+      }
+    }
+  ]
+}

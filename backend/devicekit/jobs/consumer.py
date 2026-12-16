@@ -13,13 +13,13 @@ SQLAlchemy, so no Flask app context is needed on the worker threads.
 """
 import logging
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from devicekit.db import session_scope
+from devicekit.db import lock_for_edit, session_scope
 from devicekit.jobs import registry
 from devicekit.jobs.models import Job
+from devicekit.queue_bus.models import QueueMessage
 from devicekit.jobs.service import GROUP_SLUG, QUEUE_SLUG, QUEUE_CONFIG
 from devicekit.queue_bus.service import QueueBusService
 
@@ -39,40 +39,55 @@ class JobConsumer:
         self._inflight = 0
         self._inflight_lock = threading.Lock()
         self._thread = None
+        self._dispatch_lock = threading.Lock()
+        self._stop = threading.Event()
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     def start(self):
-        if self.running:
-            return
-        self.running = True
-        self._executor = ThreadPoolExecutor(
-            max_workers=self.max_workers, thread_name_prefix="job-worker")
-        QueueBusService.ensure_queue(GROUP_SLUG, QUEUE_SLUG, config=QUEUE_CONFIG)
-        self._thread = threading.Thread(target=self._run, daemon=True, name="job-consumer")
-        self._thread.start()
+        with self._dispatch_lock:
+            if self.running:
+                return
+            QueueBusService.ensure_queue(GROUP_SLUG, QUEUE_SLUG, config=QUEUE_CONFIG)
+            self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="job-worker")
+            self._stop = threading.Event()
+            self.running = True
+            self._thread = threading.Thread(target=self._run, args=(self._stop,), daemon=True, name="job-consumer")
+            self._thread.start()
         logger.info("Job consumer started (max_workers=%d)", self.max_workers)
 
-    def stop(self):
-        self.running = False
-        if self._executor is not None:
-            self._executor.shutdown(wait=False)
+    def stop(self, *, wait=False):
+        with self._dispatch_lock:
+            if not self.running:
+                return
+            self.running = False
+            self._stop.set()
+            executor, thread = self._executor, self._thread
             self._executor = None
+        if thread is not threading.current_thread():
+            thread.join()
+        executor.shutdown(wait=wait)
 
-    def _run(self):
-        while self.running:
+    def _run(self, stop):
+        while not stop.is_set():
             try:
-                self.poll_once()
+                self.poll_once(stop)
             except Exception as e:  # pragma: no cover - defensive
                 logger.error(f"Job consumer error: {e}")
-            time.sleep(self.poll_interval_seconds)
+            stop.wait(self.poll_interval_seconds)
 
     # ------------------------------------------------------------------
     # Polling
     # ------------------------------------------------------------------
-    def poll_once(self):
+    def poll_once(self, stop=None):
         """Claim up to the number of free worker slots and dispatch each to the pool."""
+        with self._dispatch_lock:
+            if self._executor is None or (stop is not None and stop.is_set()):
+                return 0
+            return self._dispatch()
+
+    def _dispatch(self):
         # Reclaim any in-flight message whose visibility deadline lapsed (a worker that died
         # without taking the process down) so it can be redelivered.
         try:
@@ -115,66 +130,71 @@ class JobConsumer:
             return
 
         with session_scope() as s:
-            job = s.get(Job, job_id)
-            if not job:
-                QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"])
+            job = lock_for_edit(s, s.query(Job).filter_by(id=job_id)).one_or_none()
+            if (not job or job.status in Job.TERMINAL_STATUSES
+                    or job.queue_message_id not in (None, message["id"])):
+                QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"], session=s)
                 return
-            # Honor a cancellation (or a restart-reconciled terminal state) requested before
-            # this message was picked up.
-            if job.status in Job.TERMINAL_STATUSES:
-                QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"])
+            delivery = s.get(QueueMessage, message["id"])
+            if (job.status != Job.STATUS_PENDING or delivery is None
+                    or delivery.status != QueueMessage.STATUS_IN_FLIGHT or delivery.attempts != message.get("attempts")):
                 return
             kind = job.kind
-
-        handler = registry.get(kind)
-        if handler is None:
-            # Unroutable — fail without burning retries, and complete the message so it
-            # doesn't loop.
-            self._mark_terminal_failure(job_id, f"No handler registered for kind {kind!r}")
-            QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"])
-            return
-
-        with session_scope() as s:
-            job = s.get(Job, job_id)
-            job.status = Job.STATUS_RUNNING
-            job.started_at = job.started_at or datetime.utcnow()
-            job.attempts = message.get("attempts") or job.attempts or 0
-            job.queue_message_id = message["id"]
+            handler = registry.get(kind)
+            if handler is None:
+                job.status = Job.STATUS_FAILED
+                job.error_message = f"No handler registered for kind {kind!r}"
+                job.completed_at = datetime.utcnow()
+                QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"], session=s)
+            else:
+                job.status = Job.STATUS_RUNNING
+                job.started_at = job.started_at or datetime.utcnow()
+                job.attempts = delivery.attempts
+                job.queue_message_id = delivery.id
             job_dict = job.to_dict(include_payload=True)
 
+        if handler is None:
+            self._emit_event("job.failed", job_dict)
+            return
         self._emit_event("job.running", job_dict)
 
         try:
             result = handler(job_dict)
-            with session_scope() as s:
-                job = s.get(Job, job_id)
-                if job and job.status == Job.STATUS_RUNNING:
+        except Exception as e:
+            logger.error(f"Job {job_id} ({kind}) failed: {e}")
+            self._fail(job_id, message, str(e))
+            return
+
+        # Persist the known outcome before acknowledging. If the acknowledgement
+        # fails, redelivery sees the terminal row and only acknowledges the pointer.
+        emitted = None
+        with session_scope() as s:
+            job = lock_for_edit(s, s.query(Job).filter_by(id=job_id)).one_or_none()
+            if job and job.queue_message_id == message["id"]:
+                if job.status == Job.STATUS_RUNNING:
                     job.set_result(result)
                     job.status = Job.STATUS_SUCCEEDED
                     job.completed_at = datetime.utcnow()
                     job.error_message = None
-                emitted = job.to_dict(include_payload=True) if job else None
-            QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"])
-            if emitted:
-                self._emit_event("job.succeeded", emitted)
-        except Exception as e:
-            logger.error(f"Job {job_id} ({kind}) failed: {e}")
-            self._fail(job_id, message, str(e))
+                    emitted = job.to_dict(include_payload=True)
+                elif job.status == Job.STATUS_CANCELLED and job.completed_at is None:
+                    job.completed_at = datetime.utcnow()
+        if emitted:
+            self._emit_event("job.succeeded", emitted)
+        QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"])
 
     def _fail(self, job_id, message, error):
-        outcome = None
-        try:
-            outcome = QueueBusService.fail(
-                GROUP_SLUG, QUEUE_SLUG, message["id"], error_message=(error or "")[:500])
-        except Exception as e:
-            logger.error(f"Failed to mark job message failed: {e}")
-
         with session_scope() as s:
-            job = s.get(Job, job_id)
-            if job is None:
+            job = lock_for_edit(s, s.query(Job).filter_by(id=job_id)).one_or_none()
+            if not job or job.queue_message_id != message["id"] or job.status != Job.STATUS_RUNNING:
+                if job and job.queue_message_id == message["id"] and job.status == Job.STATUS_CANCELLED and job.completed_at is None:
+                    job.completed_at = datetime.utcnow()
+                QueueBusService.complete(GROUP_SLUG, QUEUE_SLUG, message["id"], session=s)
                 return
+            outcome = QueueBusService.fail(GROUP_SLUG, QUEUE_SLUG, message["id"],
+                                           error_message=(error or "")[:500], session=s)
             job.error_message = (error or "")[:2000]
-            if outcome and outcome.get("status") == "dead_letter":
+            if outcome["status"] == "dead_letter":
                 job.status = Job.STATUS_FAILED
                 job.completed_at = datetime.utcnow()
                 terminal = True
@@ -185,17 +205,6 @@ class JobConsumer:
             emitted = job.to_dict(include_payload=True)
         if terminal:
             self._emit_event("job.failed", emitted)
-
-    def _mark_terminal_failure(self, job_id, reason):
-        with session_scope() as s:
-            job = s.get(Job, job_id)
-            if not job:
-                return
-            job.status = Job.STATUS_FAILED
-            job.error_message = reason
-            job.completed_at = datetime.utcnow()
-            emitted = job.to_dict(include_payload=True)
-        self._emit_event("job.failed", emitted)
 
     def _emit_event(self, event_type, job_dict):
         if self._emit is None:

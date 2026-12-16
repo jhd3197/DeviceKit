@@ -13,10 +13,13 @@ flask-limiter==3.8.0
 SQLAlchemy==2.0.23
 alembic==1.14.1
 croniter==3.0.3
+pytz>=2024.2
 websocket-client==1.9.0
 cryptography==46.0.5
 bcrypt==4.0.1
 pyotp==2.9.0
 mcp==1.28.1
+starlette>=0.40
+uvicorn>=0.31.1
 PyYAML==6.0.3
 jsonschema==4.26.0

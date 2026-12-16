@@ -1,0 +1,13 @@
+{
+  "format": "devicekit-template/1",
+  "slug": "feed-inbox",
+  "release": 1,
+  "recipe": {
+    "name": "Collect feed items",
+    "inputs": {"1.source_id": {"type": "feed", "required": true}},
+    "steps": [{"id": "s1", "type": "collect_feed_items", "config": {"source_id": {"$input": "1.source_id"}}}],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {"collect_feed_items": null}
+}

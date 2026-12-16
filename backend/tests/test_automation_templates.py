@@ -7,6 +7,7 @@ and uninstall removes exactly those seeded automations — the marketplace round
 import json
 import os
 import shutil
+from pathlib import Path
 
 import pytest
 from flask import Flask
@@ -101,3 +102,21 @@ def test_templates_survive_disable(fresh_db, builtin_root):
     client.install_builtin_extension(SLUG)
     client.disable_extension(SLUG)
     assert len(_seeded(client)) == 1
+
+
+@pytest.mark.parametrize("kind", ["manual-trigger", "cron-trigger", "cycle"])
+def test_graph_seeding_preserves_manual_graph_only(fresh_db, builtin_root, kind):
+    graph = {"version": 1, "nodes": [
+        {"id": "a", "type": "cron-trigger" if kind == "cron-trigger" else "manual-trigger"},
+        {"id": "b", "type": "dk.wait", "config": {"delay": 100}}],
+        "edges": [{"source": "a", "target": "b"}]}
+    if kind == "cycle":
+        graph["edges"].append({"source": "b", "target": "a"})
+    path = Path(builtin_root) / SLUG / "backend" / "automations" / "greet.json"
+    path.write_text(json.dumps({"name": "Graph", "graph": graph}), encoding="utf-8")
+    client = _client()
+    client.install_builtin_extension(SLUG)
+    if kind == "manual-trigger":
+        assert _seeded(client)[0]["graph"] == graph
+    else:
+        assert not _seeded(client)

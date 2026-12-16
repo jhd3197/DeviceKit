@@ -7,7 +7,7 @@ the daily job's ledger all run without a phone. Live driving is checked separate
 """
 import os
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs
 
 import pytest
@@ -45,6 +45,10 @@ class _El:
     def get_text(self):
         return self.p.composer if self._name() == "entry" else ""
 
+    @property
+    def count(self):
+        return self.p.screen.count(self.txt) if self.txt is not None else int(self.exists())
+
     def click(self):
         self.p.clicks.append(self._name() or self.txt)
         if self._name() == "send":
@@ -55,6 +59,7 @@ class _El:
             self.p.screen = list(self.p.channels)
         elif self.txt in self.p.channels:
             self.p.ids = {"entry", "send"}
+            self.p.selected_channel = self.txt
             self.p.activity = "com.whatsapp.newsletter.NewsletterActivity"
 
     def clear_text(self):
@@ -121,7 +126,14 @@ class _Dev:
         return _El(self.p, rid=resourceId, text=text if text is not None else description)
 
     def dump_hierarchy(self):
-        return "<hierarchy>" + "".join(f'<node text="{t}"/>' for t in self.p.screen) + "</hierarchy>"
+        from xml.etree.ElementTree import Element, SubElement, tostring
+        root = Element("hierarchy")
+        for title in self.p.screen:
+            SubElement(root,"node",text=title)
+        if self.p.activity == "com.whatsapp.newsletter.NewsletterActivity":
+            for rid, value in (("conversation_contact_name",self.p.selected_channel),("newsletter_icon",""),("entry",self.p.composer)):
+                SubElement(root,"node",{"text":value,"resource-id":PKG+":id/"+rid,"package":PKG,"visible-to-user":"true"})
+        return tostring(root,encoding="unicode")
 
     def app_current(self):
         return {"package": self.p.package, "activity": self.p.activity}
@@ -211,7 +223,7 @@ def _mod(name):
     return __import__(f"devicekit.extensions.devicekit_whatsapp.{name}", fromlist=[name])
 
 
-def _feed(monkeypatch, available=True, text=TEXT, status=200):
+def _feed(monkeypatch, available=True, text=TEXT, status=200, generated_at=None, data_at=None):
     driver = _mod("driver")
     calls = []
 
@@ -219,8 +231,8 @@ def _feed(monkeypatch, available=True, text=TEXT, status=200):
         status_code = status
 
         def json(self):
-            return {"success": True, "data": {"posts": [
-                {"key": "piezas", "available": available, "text": text,
+            return {"success": True, "data": {"generated_at": generated_at, "posts": [
+                {"key": "piezas", "available": available, "text": text, "data_at": data_at,
                  "reason": None if available else "Sunday: no digest"},
                 {"key": "sismo", "available": False, "text": None, "reason": "no quake"},
             ]}}
@@ -236,6 +248,271 @@ def _feed(monkeypatch, available=True, text=TEXT, status=200):
 def _utc(h, m=0):
     # Caracas is UTC-4 all year: 07:00 Caracas = 11:00 UTC.
     return datetime(2026, 12, 12, h, m, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("available,age,status,code", [
+    (True, 0, "completed", "dry_run_completed"), (False, 0, "skipped", "post_unavailable"),
+    (True, 2, "blocked", "stale_edition"), (True, None, "blocked", "undated_edition"),
+])
+def test_remote_template_worker_never_sends(fresh_db, tmp_path, monkeypatch, available, age, status, code):
+    import json
+    import uuid
+    from devicekit.jobs.consumer import JobConsumer
+    from devicekit.jobs.service import GROUP_SLUG, QUEUE_SLUG
+    from devicekit.queue_bus.service import QueueBusService
+    from devicekit.template_api import approval, _submit
+    from devicekit.services.template_catalog import catalog, install, preview
+    from template_host import reviewed_copy
+
+    c = _client(channel_name="Tunotica", device_id=DEV, daily_enabled=False, dry_run=False)
+    c.init_jobs()
+    QueueBusService.ensure_queue(GROUP_SLUG, QUEUE_SLUG)
+    now = datetime.now(timezone.utc)
+    fetches = _feed(monkeypatch, available=available, generated_at=now.isoformat(),
+                    data_at=(now - timedelta(days=age)).isoformat() if age is not None else None)
+    if code != "dry_run_completed":
+        monkeypatch.setattr(c, "screen_connection", lambda *args: pytest.fail("Unexpected phone probe"), raising=False)
+    typed = []
+    original_set_text = _El.set_text
+
+    def record_text(element, value):
+        typed.append(value)
+        original_set_text(element, value)
+
+    monkeypatch.setattr(_El, "set_text", record_text)
+    slug = "tunotica-channel-dry-run"
+    entry = catalog()[slug]
+    plan = preview(c, slug, entry, {})
+    assert not plan["blockers"] and "feed_token" not in json.dumps(plan)
+    result, installed_status = install(c, slug, entry, {}, plan["fingerprint"], None)
+    assert installed_status == 201
+    doc = reviewed_copy(result["id"], plan["fingerprint"])
+    client = {"id": str(uuid.uuid4()), "ip": "127.0.0.1", "hash": "0"*64, "templates": ["test"]}
+    grants = {"test": approval("test", doc)}
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps({"clients": {"pc": client}, "templates": grants}), encoding="utf-8")
+    key = str(uuid.uuid4())
+
+    def submit():
+        return _submit(client, grants, "test", key, policy_path=policy_path)
+
+    assert submit().status_code == 202
+    message, = QueueBusService.receive(GROUP_SLUG, QUEUE_SLUG)
+    JobConsumer().process_message(message)
+    result = json.loads(submit().body)
+    assert result["status"] == status and result["result"] == code
+    assert result["dry_run"] is True
+    assert "send" not in c.phone.clicks and c.phone.sent == [] and not c.phone.composer
+    assert typed == ([TEXT] if code == "dry_run_completed" else [])
+    assert len(fetches) == 1
+
+
+def install_channel_package(c, *, channel=None):
+    import json
+    from pathlib import Path
+    from devicekit.services import phone_library, template_bundles
+    path = Path(__file__).resolve().parents[2] / "examples/template-packages/tunotica-channel-r4.devicekit.json"
+    bundle = json.loads(path.read_text(encoding="utf-8"))
+    args = {"bundle": bundle}
+    preview = template_bundles.transfer(c, None, args, exporting=False)
+    assert preview["origin"]["requires"]["whatsapp_post_channel"]["version"] == "1.5.0"
+    imported = template_bundles.transfer(c, None, {**args, "commit": True, "fingerprint": preview["fingerprint"]},
+                                         exporting=False)
+    args = {"item": imported["id"], "device": DEV}
+    if channel:
+        args["inputs"] = {"1.channel":channel}
+    plan = phone_library.template(c, None, args, install=True)
+    copy = phone_library.template(c, None, {**args, "commit": True, "fingerprint": plan["fingerprint"]}, install=True)
+    return copy["automation_id"]
+
+
+def test_portable_channel_package_uses_local_driver_and_never_sends(fresh_db, monkeypatch):
+    from devicekit.jobs.consumer import JobConsumer
+    from devicekit.jobs.service import GROUP_SLUG, QUEUE_SLUG
+    from devicekit.queue_bus.service import QueueBusService
+    c = _client(daily_enabled=False, channel_name="Tunotica", dry_run=False)
+    c.init_jobs()
+    copy = install_channel_package(c)
+    stamp = datetime.now(timezone.utc).isoformat()
+    _feed(monkeypatch, generated_at=stamp, data_at=stamp)
+    run = c.execute_automation(copy, None)
+    message, = QueueBusService.receive(GROUP_SLUG, QUEUE_SLUG)
+    JobConsumer().process_message(message)
+    result = c.get_automation_run(run["id"])
+    assert result["status"] == "completed"
+    assert "send" not in c.phone.clicks and not c.phone.sent and not c.phone.composer
+
+
+@pytest.mark.parametrize("change", [None, "profile", "version", "feed", "handler", "activate_send", "missing_receipt",
+                                    "reconnected", "legacy_reconnected", "during_feed"])
+def test_installed_remote_channel_rechecks_the_approved_destination_phone_and_driver(fresh_db, monkeypatch, tmp_path, change):
+    from starlette.testclient import TestClient
+    import template_policy
+    from devicekit.db import session_scope
+    from devicekit.models import Automation, AutomationRun
+    from devicekit.jobs.service import GROUP_SLUG, QUEUE_SLUG
+    from devicekit.queue_bus.service import QueueBusService
+    from devicekit.services import phone_readiness, remote_packages, workflow_screen
+    from devicekit.template_api import make_app
+    from test_automation_screen import drain_one
+    from test_template_api import headers, principal
+
+    c = _client(daily_enabled=False, channel_name="A different default", dry_run=False)
+    c.init_jobs()
+    QueueBusService.ensure_queue(GROUP_SLUG, QUEUE_SLUG)
+    copy = install_channel_package(c, channel="Tunotica")
+    facts = {"user":0, "version":102, "connection":"1"}
+    monkeypatch.setattr(c, "screen_connection", lambda _: ("physical-a",facts["connection"]), raising=False)
+    def inspect(_, device, connection, packages=(), **options):
+        return {"android_user":facts["user"],"foreground_user":facts["user"],"user_serial":11,
+                "packages":{package:facts["version"] for package in packages},"ready":True,"blockers":[],
+                "awake":True,"locked":False}
+    monkeypatch.setattr(phone_readiness,"inspect",inspect)
+    path = tmp_path/"policy.json"
+    template_policy.save(path,{"templates":{},"clients":{"pc":principal(names=("daily",))}})
+    def review(**extra):
+        return remote_packages.local_review(c,{"workflow":copy,**extra},tmp_path)
+    with pytest.raises(ValueError, match="assign"):
+        review()
+    plan = workflow_screen.assign(c,copy,None,DEV,"fixed",preview=True)
+    workflow_screen.assign(c,copy,None,DEV,"fixed",profile_key=plan["fingerprint"])
+    viewed = review()
+    assert viewed["phone"]["packages"] == {PKG:102}
+    assert viewed["summary"]["actions"][0]["destination"] == "Tunotica"
+    review(name="daily", fingerprint=viewed["fingerprint"])
+    assert viewed["reconnect"] == "same_phone_and_profile"
+    if change == "legacy_reconnected":
+        stored = template_policy.read(path)
+        del stored["templates"]["daily"]["package"]["reconnect"]
+        template_policy.save(path,stored)
+    if change in ("reconnected","legacy_reconnected"):
+        facts["connection"] = "2"
+    http = TestClient(make_app(path,runtime=c),base_url="https://testserver")
+    request = headers()
+    queued = http.post("/v1/templates/daily/runs",headers=request)
+    assert queued.status_code == 202, queued.text
+    stamp = datetime.now(timezone.utc).isoformat()
+    reads = _feed(monkeypatch, generated_at=stamp, data_at=stamp)
+    if change == "during_feed":
+        read = _mod("driver").read_edition
+        def then_reconnect(*args,**kwargs):
+            edition = read(*args,**kwargs)
+            facts["connection"] = "2"
+            return edition
+        monkeypatch.setattr(_mod("driver"),"read_edition",then_reconnect)
+    if change == "profile":
+        facts["user"] += 1
+    if change == "version":
+        facts["version"] += 1
+    if change == "feed":
+        c.update_extension_config(SLUG,{"feed_url":"https://changed.example/edition"})
+        refused = http.post("/v1/templates/daily/runs",headers=headers())
+        assert refused.status_code == 409 and refused.json()["error"] == "approval_changed"
+    if change == "handler":
+        old = c.step_type_registry()["whatsapp_post_channel"]
+        monkeypatch.setitem(c._ext_step_types,"whatsapp_post_channel",{**old,"driver_build":"0"*64})
+    if change == "missing_receipt":
+        monkeypatch.setattr(_mod("driver"), "post_channel", lambda *args, **kwargs: {"adapter":"fixture","version":"2.26","channel":"Tunotica","dry_run":True})
+    if change == "activate_send":
+        with session_scope() as s:
+            row = s.get(Automation,copy)
+            step, = row.steps
+            row.steps = [{**step,"config":{**step["config"],"dry_run":"no"}}]
+    drain_one()
+    received = http.post("/v1/templates/daily/runs",headers=request)
+    assert received.status_code == 200
+    result = received.json()
+    expected = {None:"dry_run_completed", "reconnected":"dry_run_completed", "during_feed":"phone_disconnected",
+                "missing_receipt":"check_draft"}.get(change, "approval_changed")
+    assert result["result"] == expected, result
+    if expected == "dry_run_completed":
+        assert result["draft_cleared"] and result["sent"] is False
+    if change == "missing_receipt":
+        assert result["status"] == "blocked" and result["needs_review"] and "sent" not in result
+    assert result["dry_run"] and result["run_id"] == queued.json()["run_id"]
+    assert len(reads) == int(change in (None, "reconnected", "during_feed", "missing_receipt")) and not c.phone.sent
+    assert all(secret not in received.text for secret in ("Tunotica",DEV,PKG,TEXT))
+    with session_scope() as s:
+        row = s.get(AutomationRun,result["run_id"])
+        assert row.automation_id == copy
+        effects = row.trigger.get("effects",[])
+        if expected != "dry_run_completed":
+            assert not effects
+        else:
+            assert len(effects) == 1 and effects[0]["temporary_draft"] and effects[0]["state"] == "confirmed"
+
+
+def test_edition_checker_runs_on_host_and_reports_local_day(fresh_db, monkeypatch):
+    from devicekit.jobs.consumer import JobConsumer
+    from devicekit.jobs.service import GROUP_SLUG, QUEUE_SLUG
+    from devicekit.queue_bus.service import QueueBusService
+    from devicekit.services.template_catalog import catalog, install, preview
+    c = _client(daily_enabled=False)
+    c.init_jobs()
+    monkeypatch.setattr(c, "screen_connection", lambda *args: pytest.fail("Unexpected phone probe"), raising=False)
+    stamp = datetime.now(timezone.utc).isoformat()
+    _feed(monkeypatch, generated_at=stamp, data_at=stamp)
+    slug = "tunotica-edition-check"
+    entry = catalog()[slug]
+    plan = preview(c, slug, entry, {})
+    assert plan["host_only"] and not plan["blockers"] and plan["remote_eligible"]
+    copy, _ = install(c, slug, entry, {}, plan["fingerprint"], None)
+    run = c.execute_automation(copy["id"], None)
+    message, = QueueBusService.receive(GROUP_SLUG, QUEUE_SLUG)
+    JobConsumer().process_message(message)
+    saved = c.get_automation_run(run["id"])
+    assert saved["status"] == "completed" and saved["device_id"] is None
+    assert "'state': 'current'" in saved["step_results"][0]["output"]
+    assert TEXT not in saved["step_results"][0]["output"]
+
+
+@pytest.mark.parametrize("can_clear", [True, False])
+def test_rehearsal_of_live_configured_channel_forces_draft_cleanup(fresh_db, monkeypatch, can_clear):
+    from devicekit.jobs.consumer import JobConsumer
+    from devicekit.jobs.service import GROUP_SLUG, QUEUE_SLUG
+    from devicekit.queue_bus.service import QueueBusService
+    from devicekit.services.rehearsal import request_run
+    client = _client(daily_enabled=False, channel_name="Tunotica", dry_run=False)
+    client.init_jobs()
+    if not can_clear:
+        monkeypatch.setattr(_El, "clear_text", lambda _: None)
+    stamp = datetime.now(timezone.utc).isoformat()
+    _feed(monkeypatch, generated_at=stamp, data_at=stamp)
+    flow = client.create_automation("Rehearsal", steps=[{"id": "post", "type": "whatsapp_post_channel",
+                                   "config": {"post_key": "piezas", "dry_run": "no"}}])
+    plan, code = request_run(client, flow, {"device_id": DEV})
+    assert code == 200 and plan["blockers"] == [] and not client.phone.clicks
+    run, code = request_run(client, flow, {"device_id": DEV, "commit": True, "fingerprint": plan["fingerprint"]})
+    assert code == 201
+    msg, = QueueBusService.receive(GROUP_SLUG, QUEUE_SLUG)
+    JobConsumer().process_message(msg)
+    result = client.get_automation_run(run["id"])
+    receipt, = result["trigger"]["effects"]
+    assert "send" not in client.phone.clicks and not client.phone.sent and receipt["temporary_draft"]
+    if not can_clear:
+        assert result["status"] == "failed" and result["review_state"] == "open"
+        assert receipt["state"] == "unconfirmed" and client.phone.composer == TEXT
+        return
+    assert result["status"] == "completed" and "'draft_cleared': True" in result["step_results"][0]["output"]
+    assert receipt["state"] == "confirmed" and receipt["temporary_draft"]
+    assert "send" not in client.phone.clicks and not client.phone.sent and not client.phone.composer
+
+
+def test_edition_uses_source_day_and_accepts_legacy_undated_feeds(fresh_db):
+    _client()
+    edition = _mod("edition")
+    now = _utc(4, 5).astimezone(_mod("daily").zone("America/Caracas"))
+    post = {"key": "piezas", "available": True, "text": "example"}
+    assert edition.assess({}, post, now)["state"] == "undated"
+    assert edition.assess({}, post, now, True)["state"] == "undated_edition"
+    feed = {"generated_at": now.isoformat()}
+    post["data_at"] = _utc(3, 58).isoformat()
+    assert edition.assess(feed, post, now)["state"] == "stale_edition"
+    for invalid in ("n/a", "2026-12-12T04:00:00", _utc(5).isoformat()):
+        post["data_at"] = invalid
+        assert edition.assess(feed, post, now)["state"] == "invalid_edition"
+    post.update(available=False)
+    assert edition.assess(feed, post, now)["state"] == "post_unavailable"
 
 
 # --------------------------------------------------------------------------- install
@@ -353,6 +630,111 @@ def test_post_channel(fresh_db):
     assert r["channel"] == "Tunotica" and c.phone.sent == [TEXT]
 
 
+
+@pytest.mark.parametrize("entry_text, show_mic, show_send, title, expected", [
+    ("Write an update", True, False, "Tunotica", True),
+    ("Write an update", False, True, "Tunotica", False),
+    ("Write an update", True, True, "Tunotica", False),
+    ("Write an update", True, False, "Other", False),
+    ("My draft", True, False, "Tunotica", False),
+])
+@pytest.mark.parametrize("channel_marker", ["newsletter_icon", "newsletter_message_view_count"])
+def test_channel_empty_prompt(fresh_db, entry_text, show_mic, show_send, title, expected, channel_marker):
+    from types import SimpleNamespace
+    from xml.etree.ElementTree import Element, SubElement, tostring
+
+    _client(channel_name="Tunotica")
+    root = Element("hierarchy")
+    controls = {"entry": entry_text, "conversation_contact_name": title, channel_marker: ""}
+    if show_mic:
+        controls["voice_note_btn"] = ""
+    if show_send:
+        controls["send"] = ""
+    for name, text in controls.items():
+        SubElement(root, "node", {"resource-id": f"{PKG}:id/{name}", "text": text,
+                                 "visible-to-user": "true", "enabled": "true"})
+    ui = SimpleNamespace(rid=lambda name: f"{PKG}:id/{name}",
+                         d=SimpleNamespace(dump_hierarchy=lambda: tostring(root)))
+    ctx = SimpleNamespace(vars={"channel": "Tunotica"})
+    assert _mod("adapters").composer_empty(ctx, ui, entry_text) is expected
+
+
+def test_channel_preserves_existing_draft(fresh_db):
+    from devicekit_sdk.appdriver import AppDriverError
+    c = _client(channel_name="Tunotica")
+    c.phone.composer = "personal draft"
+    with pytest.raises(AppDriverError, match="not empty"):
+        _mod("driver").post_channel(DEV, TEXT, dry=True)
+    assert c.phone.composer == "personal draft" and not c.phone.sent
+
+
+def test_wrong_channel_fails_before_edit_and_destination_change_preserves_draft(fresh_db,monkeypatch):
+    from devicekit_sdk.appdriver import AppDriverError
+    c = _client(channel_name="Tunotica")
+    original = _Dev.dump_hierarchy
+    def other_header(ui):
+        return original(ui).replace('text="Tunotica" resource-id=', 'text="Different channel" resource-id=')
+    monkeypatch.setattr(_Dev,"dump_hierarchy",other_header)
+    with pytest.raises(AppDriverError,match="selected channel"):
+        _mod("driver").post_channel(DEV,TEXT,dry=True)
+    assert not c.phone.sent and not c.phone.composer
+    monkeypatch.setattr(_Dev,"dump_hierarchy",original)
+    def switched(entry, value):
+        entry.p.composer = value
+        entry.p.selected_channel = "Different channel"
+    monkeypatch.setattr(_El,"set_text",switched)
+    with pytest.raises(AppDriverError,match="selected channel"):
+        _mod("driver").post_channel(DEV,TEXT,dry=True)
+    assert c.phone.composer == TEXT and not c.phone.sent
+
+
+def test_channel_refuses_unreadable_composer(fresh_db, monkeypatch):
+    from devicekit_sdk.appdriver import AppDriverError
+    c = _client(channel_name="Tunotica")
+    def broken(element):
+        raise OSError()
+    monkeypatch.setattr(_El, "get_text", broken)
+    with pytest.raises(AppDriverError, match="cannot read"):
+        _mod("driver").post_channel(DEV, TEXT, dry=True)
+    assert c.phone.composer == "" and not c.phone.sent
+
+
+def test_rehearsal_requires_verified_clear(fresh_db, monkeypatch):
+    from devicekit_sdk.appdriver import AppDriverError
+    c = _client(channel_name="Tunotica")
+    monkeypatch.setattr(_El, "clear_text", lambda _: None)
+    with pytest.raises(AppDriverError, match="could not verify"):
+        _mod("driver").post_channel(DEV, TEXT, dry=True)
+    assert c.phone.composer == TEXT and not c.phone.sent
+
+
+def test_busy_phone_refuses_concurrent_whatsapp_flow(fresh_db, monkeypatch):
+    from devicekit_sdk.appdriver import AppDriverError
+    c = _client(channel_name="Tunotica")
+    driver = _mod("driver")
+    monkeypatch.setattr(driver, "_busy", {DEV})
+    with pytest.raises(AppDriverError, match="already using"):
+        driver.post_channel(DEV, TEXT, dry=True)
+    assert not c.phone.clicks
+
+
+def test_driver_refusal_cannot_press_home_on_reconnected_phone(fresh_db, monkeypatch):
+    from devicekit_sdk.appdriver import AppDriverError
+    c = _client(channel_name="Tunotica")
+    generation = ["1"]
+    monkeypatch.setattr(c, "screen_connection", lambda device: ("physical", generation[0]), raising=False)
+    original = c.run_adb_command
+    def disconnect(command, device=None):
+        if "dumpsys window" in command:
+            generation[0] = "2"
+            raise AppDriverError("lost original screen")
+        return original(command, device=device)
+    monkeypatch.setattr(c, "run_adb_command", disconnect)
+    with pytest.raises(AppDriverError, match="connection changed"):
+        _mod("driver").post_channel(DEV, TEXT, dry=True)
+    assert "press:home" not in c.phone.clicks
+
+
 def test_post_channel_after_a_chat(fresh_db):
     """On the phone a plain launch resumed the chat the last link opened, where the tab bar is
     hidden. The channel flow starts WhatsApp on its home screen instead."""
@@ -444,6 +826,41 @@ def test_channel_target(fresh_db, monkeypatch):
     _feed(monkeypatch)
     out = _mod("daily").run(now=_utc(11, 5))
     assert out["results"] == [{"target": "Tunotica", "status": "sent", "detail": out["results"][0]["detail"]}]
+
+
+def test_interrupted_daily_submission_keeps_one_durable_claim(fresh_db, monkeypatch):
+    client = _client(dry_run=False, recipients=PHONE)
+    _feed(monkeypatch)
+    original = _El.click
+    class Interrupted(BaseException):
+        pass
+    def interrupt_after_tap(element):
+        original(element)
+        if element._name() == "send":
+            raise Interrupted()
+    monkeypatch.setattr(_El, "click", interrupt_after_tap)
+    daily = _mod("daily")
+    with pytest.raises(Interrupted):
+        daily.run(now=_utc(11, 5))
+    receipt, = _mod("models").recent()
+    assert receipt["status"] == "sending" and receipt["app_version"] == client.phone.version
+    assert daily.run(now=_utc(11, 10))["status"] == "done"
+    assert len(client.phone.sent) == 1
+
+
+def test_unreadable_composer_after_submission_is_uncertain(fresh_db, monkeypatch):
+    client = _client(dry_run=False, recipients=PHONE)
+    _feed(monkeypatch)
+    original = _El.get_text
+    def read(element):
+        if element._name() == "entry" and client.phone.sent:
+            raise OSError("Unreadable composer.")
+        return original(element)
+    monkeypatch.setattr(_El, "get_text", read)
+    daily = _mod("daily")
+    assert daily.run(now=_utc(11, 5))["results"][0]["status"] == "unverified"
+    assert daily.run(now=_utc(11, 10))["status"] == "done"
+    assert len(client.phone.sent) == 1
 
 
 # --------------------------------------------------------------------------- routes

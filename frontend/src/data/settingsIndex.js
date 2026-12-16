@@ -15,7 +15,7 @@ export const SETTINGS_INDEX = [
   {
     id: 'instance-name',
     label: 'Instance name',
-    description: 'Rename this DeviceKit node; shown in the sidebar and page titles.',
+    description: 'Rename this DeviceKit installation in About.',
     keywords: 'instance name rename node title hostname branding label',
     tab: 'general',
     adminOnly: false,

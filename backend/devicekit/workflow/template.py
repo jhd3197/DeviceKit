@@ -98,3 +98,22 @@ def render_config(config, context=None, variables=None, steps=None, trigger=None
     if isinstance(config, list):
         return [render_config(v, context, variables, steps, trigger) for v in config]
     return config
+
+
+def render_linear_config(value, variables=None, trigger=None):
+    """Ordered steps retain unknown flat references and may read explicit trigger fields."""
+    variables = variables or {}
+    if isinstance(value, str):
+        def replace(match):
+            key = match.group(1).strip()
+            if key.startswith("trigger.") or key == "trigger":
+                return render_template(match.group(0), trigger=trigger if trigger is not None else {})
+            if re.fullmatch(r"[a-zA-Z_]\w*", key):
+                return str(variables.get(key, match.group(0)))
+            return match.group(0)
+        return _TEMPLATE_RE.sub(replace, value)
+    if isinstance(value, dict):
+        return {k: render_linear_config(v, variables, trigger) for k, v in value.items()}
+    if isinstance(value, list):
+        return [render_linear_config(v, variables, trigger) for v in value]
+    return value

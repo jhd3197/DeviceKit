@@ -167,8 +167,12 @@ def test_already_installed_requires_force(fresh_db):
     with pytest.raises(ValueError) as ei:
         client.install_extension_from_zip(_make_zip())
     assert "already installed" in str(ei.value)
-    # force reinstalls
-    assert client.install_extension_from_zip(_make_zip(version="1.1.0"), force=True)["version"] == "1.1.0"
+    update = client.install_extension_from_zip(_make_zip(version="1.1.0"), force=True)
+    assert update["version"] == "1.0.0"
+    assert update["driver_releases"]["pending"]["version"] == "1.1.0"
+    assert app.test_client().get("/extensions/demo-ext/ping").status_code == 200
+    cleared = client.select_driver_build("demo-ext", "cancel", update["sha256"], update["driver_releases"]["pending"]["sha256"])
+    assert not cleared.get("driver_releases", {}).get("pending")
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +191,39 @@ def test_extension_survives_restart(fresh_db, restart):
     client2.load_all_extensions(app2)  # boot loader re-activates from DB + on-disk extraction
     assert client2.get_extension("demo-ext")["status"] == "active"
     assert app2.test_client().get("/extensions/demo-ext/ping").status_code == 200
+
+
+def test_disabled_driver_boots_with_guard_and_no_registrations(fresh_db, monkeypatch):
+    client, app = _client_with_app(fresh_db)
+    client.install_extension_from_zip(_make_zip())
+    client.disable_extension("demo-ext")
+    restarted = _ExtClient()
+    registrations = []
+    monkeypatch.setattr(restarted, "_register_contributions", lambda slug, manifest: registrations.append(slug))
+    second_app = Flask("disabled_restart")
+    restarted.load_all_extensions(second_app, strict=True)
+    assert restarted._extensions["demo-ext"]["status"] == "disabled" and not registrations
+    assert second_app.test_client().get("/extensions/demo-ext/ping").status_code == 503
+    restarted.enable_extension("demo-ext")
+    assert registrations == ["demo-ext"]
+    assert second_app.test_client().get("/extensions/demo-ext/ping").status_code == 200
+
+
+def test_staged_release_cache_is_bounded_and_purge_removes_retained_builds(fresh_db):
+    from devicekit.services.driver_releases import DriverReleases
+    client, app = _client_with_app(fresh_db)
+    first = client.install_extension_from_zip(_make_zip())
+    pending = client.install_extension_from_zip(_make_zip(version="1.1.0"), force=True)
+    store = DriverReleases(_EXTENSIONS_PKG_DIR, first["slug"])
+    selected = pending["driver_releases"]["pending"]["sha256"]
+    for build in ("1.2.0", "1.3.0"):
+        with pytest.raises(ValueError, match="waiting"):
+            client.install_extension_from_zip(_make_zip(version=build), force=True)
+    assert {p.stem for p in store.root.glob("*.zip")} == {first["sha256"], selected}
+    client.select_driver_build(first["slug"], "cancel", first["sha256"], selected)
+    assert {p.stem for p in store.root.glob("*.zip")} == {first["sha256"]}
+    assert client.uninstall_extension(first["slug"], purge=True)
+    assert not list(store.root.glob("*.zip")) and not store.record.exists()
 
 
 # ---------------------------------------------------------------------------

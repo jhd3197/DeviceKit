@@ -64,8 +64,10 @@ class AuditMixin:
         username = getattr(principal, "username", None)
         kind = getattr(principal, "kind", None)
         ip = client_ip(request)
+        path = "/hooks/[redacted]" if strip_version(request.path).startswith("/hooks/") else request.path
+        action = f"{request.method} {path}"
         self.record_audit(
-            action=f"{request.method} {request.path}",
+            action=action,
             user_id=user_id,
             username=username,
             principal_kind=kind,
@@ -77,7 +79,7 @@ class AuditMixin:
         # Keep the historical in-memory activity feed populated (now attributed).
         try:
             self.log_activity(
-                action=f"{request.method} {request.path}",
+                action=action,
                 details={"status": response.status_code},
                 source_ip=ip,
                 authenticated=bool(principal and getattr(principal, "is_authenticated", False)),

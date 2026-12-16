@@ -179,6 +179,8 @@ def flush_digests():
                   .filter(NotificationRecipientSettings.digest_enabled.is_(True)).all()]
 
     for recipient in recips:
+        if recipient.startswith("workspace:"):
+            continue
         settings = PreferenceService.get_settings(recipient)
         events = settings.get("digest_events") or []
         if not events:

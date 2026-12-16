@@ -8,6 +8,20 @@ import { Canvas, RightRail, useWorkflow, deriveRunState } from '@tramo/editor/re
 import { createRegistry, BUILTIN_NODES } from '@tramo/spec'
 import '@tramo/editor/styles.css'
 import { api, subscribeToEvents } from '../api'
+import PhoneTasks from '../components/PhoneTasks'
+import WorkflowSimulation from '../components/WorkflowSimulation'
+
+const scheduleFields = [
+  {key:'expression', type:'text', label:'Five-field cron', default:'*/5 * * * *', help:'Minute, hour, day of month, month, day of week.'},
+  {key:'timezone', type:'text', label:'IANA time zone', default:'UTC', help:'For example, America/New_York.'},
+  {key:'weekdays', type:'text', label:'Allowed weekdays', optional:true, help:'Mon,Tue,Wed,Thu,Fri or leave empty for all days.'},
+  {key:'skip_dates', type:'text', label:'Excluded local dates', optional:true, help:'Separate YYYY-MM-DD dates with commas.'},
+  {key:'quiet_start', type:'text', label:'Start of quiet hours', optional:true, help:'24-hour local time, for example 22:00.'},
+  {key:'quiet_end', type:'text', label:'End of quiet hours', optional:true, help:'New runs may start at this time.'},
+  {key:'max_lateness_minutes', type:'number', label:'Maximum start delay (minutes)', optional:true, help:'Leave empty to allow late starts.'},
+  {key:'overlap', type:'select', label:'When this workflow is already active', default:'allow',
+    options:[{value:'allow',label:'Queue the next run'},{value:'skip',label:'Skip this occurrence'}]},
+]
 
 /**
  * Graph automation editor (plan 22 phase 6) — the embedded tramo editor over the
@@ -43,7 +57,7 @@ export default function WorkflowEditor() {
       </div>
     )
   }
-  if (!pack || !automation) {
+  if (!pack || automation?.id !== id) {
     return (
       <div className="flex-1 flex items-center justify-center text-zinc-500 text-sm">
         <Loader2 className="w-4 h-4 animate-spin mr-2" /> Loading editor…
@@ -52,6 +66,7 @@ export default function WorkflowEditor() {
   }
   return (
     <GraphSurface
+      key={id}
       id={id}
       pack={pack}
       automation={automation}
@@ -71,22 +86,47 @@ function GraphSurface({ id, pack, automation, flowRefs, onBack }) {
   const [webhook, setWebhook] = useState(null)
   const [copied, setCopied] = useState(false)
   const runIdRef = useRef(null)
+  const derivedGraph = useRef('')
+  const savedGraph = useRef('')
+  const savedRevision = useRef(null)
+  const pendingSave = useRef(Promise.resolve())
+  const [derivedSteps, setDerivedSteps] = useState([])
 
   const registry = useMemo(() => {
     const supported = new Set(pack.supported_builtins || [])
     const builtins = BUILTIN_NODES.filter((d) => supported.has(d.id))
+      .map(d => d.id === 'cron-trigger' ? {...d, fields:scheduleFields} : d)
     return createRegistry([...builtins, ...pack.nodes], [pack.integration])
   }, [pack])
 
   const loadDoc = useCallback(async () => {
-    const r = await api.getAutomationGraph(id)
+    let r
+    try { r = await api.getAutomationGraph(id) }
+    catch (error) { setValidation({ok:false, errors:[error.message]}); throw error }
+    const graph = {...r.graph, meta: r.graph.meta || {}}
     setDerived(!!r.derived)
-    return r.graph
+    setDerivedSteps(r.steps || [])
+    savedRevision.current = r.fingerprint
+    savedGraph.current = JSON.stringify(graph)
+    derivedGraph.current = r.derived ? savedGraph.current : ''
+    return graph
   }, [id])
 
-  const saveDoc = useCallback(async (doc) => {
-    await api.saveAutomationGraph(id, doc)
-    setDerived(false)
+  const saveDoc = useCallback((doc) => {
+    const write = async () => {
+      if (!doc || !savedRevision.current) throw new Error('Wait for the saved workflow to load.')
+      const signature = JSON.stringify(doc)
+      if (signature !== savedGraph.current) {
+        const result = await api.saveAutomationGraph(id, doc, savedRevision.current)
+        savedRevision.current = result.fingerprint
+        savedGraph.current = signature
+        setDerived(false)
+      }
+      return savedRevision.current
+    }
+    const saved = pendingSave.current.then(write, write)
+    pendingSave.current = saved
+    return saved
   }, [id])
 
   const workflow = useWorkflow({ loadDoc, saveDoc, registry, key: id })
@@ -133,12 +173,32 @@ function GraphSurface({ id, pack, automation, flowRefs, onBack }) {
     [workflow.doc]
   )
 
+  const [tasks, setTasks] = useState('')
+  const [testing, setTesting] = useState(false)
+  const openTasks = async (tab) => {
+    try {
+      const revision = await saveDoc(workflow.doc)
+      if ((await api.getAutomationGraph(id)).fingerprint !== revision)
+        throw new Error('Another editor changed this workflow. Reload it before continuing.')
+      setWebhook(null)
+      setTasks(tab)
+    } catch (error) {
+      setValidation({ok:false, errors:[error.message]})
+    }
+  }
+
   const startRun = async () => {
     setValidation(null)
     setRunEvents([])
-    const run = await api.runAutomation(id, selectedDevice || undefined)
-    runIdRef.current = run.id
-    setCurrentRun(run)
+    try {
+      const revision = await saveDoc(workflow.doc)
+      const run = await api.runAutomation(id, automation.phone_assignment ? undefined : selectedDevice || undefined,
+        false, revision)
+      runIdRef.current = run.id
+      setCurrentRun(run)
+    } catch (error) {
+      setValidation({ok:false, errors:[error.message]})
+    }
   }
 
   const cancelRun = async () => {
@@ -152,7 +212,7 @@ function GraphSurface({ id, pack, automation, flowRefs, onBack }) {
 
   const showWebhook = async () => {
     let info = await api.getWebhookToken(id)
-    if (!info.token) info = await api.createWebhookToken(id)
+    if (!info.token) return openTasks('activation')
     setWebhook(info)
   }
 
@@ -167,8 +227,12 @@ function GraphSurface({ id, pack, automation, flowRefs, onBack }) {
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-body workflow-editor">
+      {tasks && <PhoneTasks initialTab={tasks} copyId={id} onClose={()=>setTasks('')}/>}
+      {testing && <WorkflowSimulation id={id} steps={derivedSteps}
+        graph={derived && JSON.stringify(workflow.doc) === derivedGraph.current ? undefined : workflow.doc}
+        onClose={() => setTesting(false)}/>}
       {/* Header */}
-      <div className="flex items-center gap-3 px-4 py-2.5 border-b border-main bg-card shrink-0">
+      <div className="flex flex-wrap items-center gap-3 px-4 py-2.5 border-b border-main bg-card shrink-0">
         <button onClick={onBack}
                 className="p-1.5 rounded hover:bg-hover text-zinc-400">
           <ArrowLeft className="w-4 h-4" />
@@ -208,18 +272,22 @@ function GraphSurface({ id, pack, automation, flowRefs, onBack }) {
           </span>
         )}
 
+        <button disabled={!workflow.ready} onClick={()=>openTasks('save')} className="text-xs hover:underline">Save as template</button>
+        <button disabled={!workflow.ready} onClick={() => setTesting(true)} className="text-xs hover:underline">Test with sample data</button>
+        <button disabled={!workflow.ready} onClick={()=>openTasks('activation')} className="text-xs hover:underline">Review triggers</button>
         {hasWebhookTrigger && (
           <button onClick={showWebhook}
                   className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-main text-zinc-300 hover:bg-hover">
             <Webhook className="w-3.5 h-3.5" /> Webhook URL
           </button>
         )}
-        <button onClick={validate}
+        <button disabled={!workflow.ready} onClick={validate}
                 className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-main text-zinc-300 hover:bg-hover">
           <ShieldCheck className="w-3.5 h-3.5" /> Validate
         </button>
 
-        <select value={selectedDevice}
+        {automation.phone_assignment ? <span className="text-xs text-zinc-300">
+          Assigned · {automation.phone_assignment.device}</span> : <select value={selectedDevice}
                 onChange={(e) => setSelectedDevice(e.target.value)}
                 className="bg-card border border-main rounded px-2 py-1.5 text-xs text-zinc-300">
           <option value="">No device</option>
@@ -228,7 +296,7 @@ function GraphSurface({ id, pack, automation, flowRefs, onBack }) {
               {d.model || d.serial || d.device_id}
             </option>
           ))}
-        </select>
+        </select>}
         {running ? (
           <button onClick={cancelRun}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded bg-red-600/90 hover:bg-red-600 text-white">
@@ -236,7 +304,7 @@ function GraphSurface({ id, pack, automation, flowRefs, onBack }) {
             {currentRun.status === 'queued' ? 'Queued…' : 'Cancel'}
           </button>
         ) : (
-          <button onClick={startRun}
+          <button disabled={!workflow.ready} onClick={startRun}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded bg-emerald-600 hover:bg-emerald-500 text-white">
             <Play className="w-3.5 h-3.5" /> Run
           </button>

@@ -1,0 +1,19 @@
+{
+  "format": "devicekit-template/1",
+  "slug": "reader-reviewed-save",
+  "release": 1,
+  "recipe": {
+    "name": "Review a Reader save",
+    "inputs": {
+      "3.item_id": {"type": "select", "required": true, "options": ["field-notes", "reading-list"]}
+    },
+    "steps": [
+      {"id": "s1", "type": "device_health_report", "config": {}},
+      {"id": "s2", "type": "wait_for_approval", "config": {"expires_minutes": 15}},
+      {"id": "s3", "type": "reader_ensure_saved", "config": {"item_id": {"$input": "3.item_id"}}}
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {"device_health_report": null, "wait_for_approval": null, "reader_ensure_saved": null}
+}

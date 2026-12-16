@@ -1,5 +1,7 @@
 """Plan 07 phase 3 — enroll → claim → poll pairing flow."""
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -91,3 +93,34 @@ def test_passphrase_required_when_api_key_set(fresh_db, monkeypatch):
     # Correct passphrase works.
     res = c.claim_pending_agent(r["code"], passphrase="s3cret")
     assert res["enrolled"] is True
+
+
+def test_two_identical_models_pair_independently_and_poll_once(fresh_db):
+    client = _Agent()
+    info = {**INFO, "installation_id": str(uuid.uuid4())}
+    one = client.enroll_agent(info)
+    two = client.enroll_agent({**info, "installation_id": str(uuid.uuid4())})
+    assert one["device_id"] != two["device_id"]
+    assert all(p["id"] != one["pairing_id"] for p in client.list_pending_agents())
+    client.claim_pending_agent(one["code"])
+    client.claim_pending_agent(two["code"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(client.poll_enrollment, [one["pairing_id"]] * 2))
+    assert sorted(x.get("claimed") for x in results) == [False, True]
+    again = client.enroll_agent(info)
+    with pytest.raises(ValueError, match="already enrolled"):
+        client.claim_pending_agent(again["code"])
+    assert client.get_agent_secret(one["device_id"])["secret"] != client.poll_enrollment(two["pairing_id"])["secret"]
+
+
+def test_claimed_secret_expires_before_collection(fresh_db):
+    from devicekit.db import session_scope
+    from devicekit.models import PendingAgent
+    client = _Agent()
+    entry = client.enroll_agent(INFO)
+    client.claim_pending_agent(entry["code"])
+    with session_scope() as session:
+        session.get(PendingAgent, entry["pairing_id"]).expires_at = time.time() - 1
+    assert client.poll_enrollment(entry["pairing_id"]) == {"claimed": False, "expired": True}
+    again = client.enroll_agent(INFO)
+    assert client.claim_pending_agent(again["code"])["enrolled"]

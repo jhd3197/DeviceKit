@@ -4,11 +4,29 @@ The non-obvious correctness lesson: hash the tar's members and compare each to t
 the **stored** ``manifest.json`` (written beside the tarball, so a corrupt tar can't have
 rewritten it). Never trust a hash recomputed from the same file you're trying to prove good.
 """
+from contextlib import nullcontext
+from pathlib import Path
 import json
 import hashlib
 import tarfile
 
 from devicekit.models.backup import VERIFY_NONE, VERIFY_LISTED, VERIFY_HASHED
+
+ARTIFACTS = {"config.json", "devicekit.db"}
+
+
+def archive_members(tar):
+    """The local backup format contains two regular files at the archive root."""
+    members = {}
+    for member in tar:
+        if member.name not in ARTIFACTS or member.name in members or not member.isfile():
+            raise ValueError("The archive contains an unexpected member.")
+        members[member.name] = member
+    if not members:
+        raise ValueError("vacuous drill: 0 files in the archive")
+    if members.keys() != ARTIFACTS:
+        raise ValueError("The archive is missing a required file.")
+    return members
 
 
 def _load_stored_manifest(manifest_path):
@@ -16,53 +34,34 @@ def _load_stored_manifest(manifest_path):
         return json.load(f)
 
 
-def verify_backup(tar_path, manifest_path):
-    """Run the ladder against a tarball + its stored manifest.
-
-    Returns ``{level, detail}`` where level is the *highest* rung reached
-    (``none`` < ``listed`` < ``hashed``). A tar that lists but whose members' hashes don't
-    match the stored manifest stops at ``listed`` with a mismatch detail.
-    """
+def verify_backup(tar_path, manifest_path, *, destination=None):
+    """Verify both regular files, optionally writing the verified stream into a fresh scratch directory."""
     detail = {"listed": False, "hashed": False}
-
-    # --- listed: the tar is readable and holds the expected members ---
     try:
         with tarfile.open(tar_path, "r:gz") as tar:
-            members = {m.name: m for m in tar.getmembers()}
-    except Exception as e:
-        return {"level": VERIFY_NONE, "detail": {"error": f"tar not listable: {e}"}}
-    detail["listed"] = True
-    detail["members"] = sorted(members)
-
-    # --- hashed: each artifact's tar bytes match the STORED manifest hash ---
-    try:
-        manifest = _load_stored_manifest(manifest_path)
-    except Exception as e:
-        return {"level": VERIFY_LISTED, "detail": {**detail,
-                "error": f"manifest unreadable: {e}"}}
-
-    mismatches = []
-    with tarfile.open(tar_path, "r:gz") as tar:
-        for art in manifest.get("artifacts", []):
-            name = art["name"]
-            member = members.get(name)
-            if member is None:
-                mismatches.append({"name": name, "error": "missing from tar"})
-                continue
-            f = tar.extractfile(member)
-            if f is None:
-                mismatches.append({"name": name, "error": "not a file"})
-                continue
-            h = hashlib.sha256()
-            for chunk in iter(lambda: f.read(65536), b""):
-                h.update(chunk)
-            actual = h.hexdigest()
-            if actual != art["sha256"]:
-                mismatches.append({"name": name, "expected": art["sha256"],
-                                   "actual": actual})
-
-    if mismatches:
-        detail["mismatches"] = mismatches
-        return {"level": VERIFY_LISTED, "detail": detail}
-    detail["hashed"] = True
-    return {"level": VERIFY_HASHED, "detail": detail}
+            members = archive_members(tar)
+            detail.update(listed=True, members=sorted(members))
+            artifacts = _load_stored_manifest(manifest_path)["artifacts"]
+            if (not isinstance(artifacts, list) or len(artifacts) != len(ARTIFACTS)
+                    or {a["name"] for a in artifacts} != ARTIFACTS
+                    or any(not isinstance(a.get("sha256"), str) for a in artifacts)):
+                raise ValueError("Manifest must list a hash for each backup file.")
+            mismatches = []
+            for art in artifacts:
+                name = art["name"]
+                target = (Path(destination) / name).open("xb") if destination is not None else nullcontext()
+                with target as out, tar.extractfile(members[name]) as src:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: src.read(65536), b""):
+                        digest.update(chunk)
+                        if out is not None:
+                            out.write(chunk)
+                actual = digest.hexdigest()
+                if actual != art["sha256"]:
+                    mismatches.append({"name": name, "expected": art["sha256"], "actual": actual})
+            if mismatches:
+                return {"level": VERIFY_LISTED, "detail": {**detail, "mismatches": mismatches}}
+    except (OSError, EOFError, tarfile.TarError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return {"level": VERIFY_LISTED if detail["listed"] else VERIFY_NONE,
+                "detail": {**detail, "error": str(exc)}}
+    return {"level": VERIFY_HASHED, "detail": {**detail, "hashed": True}}

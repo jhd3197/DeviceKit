@@ -92,11 +92,13 @@ export default function Workspaces({ settings, save, register }) {
   const makeActive = (id) => {
     setActiveWorkspace(id)
     setActiveId(id)
+    window.location.reload()
   }
 
   const clearActive = () => {
     setActiveWorkspace('')
     setActiveId('')
+    window.location.reload()
   }
 
   const create = async () => {

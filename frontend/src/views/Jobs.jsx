@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
+import {Link} from 'react-router-dom'
 import {
   Briefcase,
   RefreshCw,
@@ -75,6 +76,7 @@ export default function Jobs() {
   const [selected, setSelected] = useState(null)
   const [loading, setLoading] = useState(true)
   const [busyId, setBusyId] = useState(null)
+  const [actionError, setActionError] = useState('')
   const esRef = useRef(null)
 
   const fetchJobs = useCallback(async () => {
@@ -119,11 +121,12 @@ export default function Jobs() {
 
   const doRetry = async (id) => {
     setBusyId(id)
+    setActionError('')
     try {
       await api.retryJob(id)
       await fetchJobs()
-    } catch {
-      /* noop */
+    } catch (err) {
+      setActionError(err.message)
     } finally {
       setBusyId(null)
     }
@@ -131,11 +134,12 @@ export default function Jobs() {
 
   const doCancel = async (id) => {
     setBusyId(id)
+    setActionError('')
     try {
       await api.cancelJob(id)
       await fetchJobs()
-    } catch {
-      /* noop */
+    } catch (err) {
+      setActionError(err.message)
     } finally {
       setBusyId(null)
     }
@@ -169,6 +173,7 @@ export default function Jobs() {
 
   return (
     <div className="flex-1 overflow-auto p-6 space-y-6">
+      {actionError && <p role="alert" className="text-err">{actionError}</p>}
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -341,7 +346,9 @@ export default function Jobs() {
                         {fmtDuration(j.duration)}
                       </td>
                       <td className="px-4 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
-                        {(j.status === 'failed' || j.status === 'cancelled') && (
+                        {j.owner_type === 'automation_run' && j.owner_id &&
+                          <Link className="mr-2 underline" to={'/automations/runs/'+j.owner_id}>Open run</Link>}
+                        {j.owner_type !== 'automation_run' && (j.status === 'failed' || j.status === 'cancelled') && (
                           <button
                             onClick={() => doRetry(j.id)}
                             disabled={busyId === j.id}

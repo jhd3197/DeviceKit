@@ -22,6 +22,7 @@ import hmac
 import hashlib
 import secrets
 import logging
+import math
 import threading
 import collections
 from queue import Queue, Empty
@@ -62,11 +63,13 @@ class AgentDeviceMixin:
                 serial = row.pop('serial', None)
                 self._agent_device_states[did] = {
                     'device_id': did,
+                    'serial': serial,
                     'info': row.get('info', {}),
                     'registered_at': row.get('registered_at'),
                     'last_heartbeat': row.get('last_heartbeat'),
                     'state': row.get('state', {}),
-                    'online': row.get('online', False),
+                    # The old process's connection cannot survive this boot.
+                    'online': False,
                     # Legacy rows may hold capabilities as an array; normalize to a map so
                     # every consumer (FQL, version view, negotiation) sees one shape.
                     'capabilities': normalize_capabilities(row.get('capabilities')),
@@ -74,8 +77,7 @@ class AgentDeviceMixin:
                     'agent_version_code': row.get('agent_version_code'),
                     'conn_token': 0,
                 }
-                if serial:
-                    self._agent_device_serial_index[serial] = did
+            self._rebuild_agent_aliases()
             if self._agent_device_states:
                 logger.info(
                     f"Loaded {len(self._agent_device_states)} persisted agent device(s)"
@@ -90,28 +92,26 @@ class AgentDeviceMixin:
 
     def find_agent_device(self, device_id):
         """Find agent device state by device_id or serial-number cross-reference."""
-        self._ensure_agent_registry()
-        # Direct lookup
-        if device_id in self._agent_device_states:
-            return self._agent_device_states[device_id]
-        # Try serial number index (ADB device IDs may be serial numbers)
-        if device_id in self._agent_device_serial_index:
-            mapped_id = self._agent_device_serial_index[device_id]
-            return self._agent_device_states.get(mapped_id)
-        # Fuzzy match: check if device_id is a substring of any agent device ID
-        for agent_id, state in self._agent_device_states.items():
-            if device_id in agent_id or agent_id in device_id:
-                return state
-            # Check serial in info
-            info = state.get('info', {})
-            if info.get('serial') == device_id:
-                return state
-        return None
+        key = self._resolve_agent_device_id(device_id)
+        with self._agent_registry_lock:
+            return self._agent_device_states.get(key)
 
     def _resolve_agent_device_id(self, device_id):
         """Map an ADB/serial id to the canonical agent device_id, if one exists."""
-        state = self.find_agent_device(device_id)
-        return state.get('device_id') if state else device_id
+        self._ensure_agent_registry()
+        with self._agent_registry_lock:
+            if device_id in self._agent_device_states:
+                return device_id
+            return self._agent_device_serial_index.get(device_id, device_id)
+
+    def _rebuild_agent_aliases(self):
+        """Only an unambiguous, exact serial may appear as a display lookup alias."""
+        aliases = {}
+        for key, state in self._agent_device_states.items():
+            serial = state.get('serial')
+            if isinstance(serial, str) and serial:
+                aliases[serial] = key if serial not in aliases else None
+        self._agent_device_serial_index = {serial: key for serial, key in aliases.items() if key is not None}
 
     # -----------------------------------------------------------
     # Registration (reconnect-aware)
@@ -140,6 +140,7 @@ class AgentDeviceMixin:
             token = old_token + 1
             self._agent_device_states[device_id] = {
                 'device_id': device_id,
+                'serial': serial,
                 'info': info or {},
                 'registered_at': prev.get('registered_at', now) if prev else now,
                 'last_heartbeat': now,
@@ -150,8 +151,7 @@ class AgentDeviceMixin:
                 'agent_version_code': version_code,
                 'conn_token': token,
             }
-            if serial:
-                self._agent_device_serial_index[serial] = device_id
+            self._rebuild_agent_aliases()
 
         # Fail the previous connection's in-flight commands (outside the lock — they own
         # their own queues).
@@ -264,42 +264,47 @@ class AgentDeviceMixin:
         """
         self._ensure_agent_registry()
         if timeout is None:
-            try:
-                from config import AGENT_COMMAND_TIMEOUT
-                timeout = AGENT_COMMAND_TIMEOUT
-            except Exception:
-                timeout = 30.0
+            from config import AGENT_COMMAND_TIMEOUT
+            timeout = self.default_device_timeout() if hasattr(self, "default_device_timeout") else AGENT_COMMAND_TIMEOUT
+        if type(timeout) not in (float, int) or not 0 < timeout <= 300:
+            raise ValueError("Use a positive command timeout of up to 300 seconds.")
         did = self._resolve_agent_device_id(device_id)
         cmd_id = self.create_device_command(did, command, args or {}, source=source)
 
         q = Queue(maxsize=1)
+        deadline = time.monotonic() + timeout
         with self._agent_registry_lock:
             state = self._agent_device_states.get(did)
             token = state.get('conn_token', 0) if state else 0
             online = bool(state and state.get('online'))
-            self._agent_inflight[cmd_id] = {
-                'queue': q, 'device_id': did, 'conn_token': token}
-            self._agent_outbound[did].append(
-                {'id': cmd_id, 'command': command, 'args': args or {}})
+            if online:
+                self._agent_inflight[cmd_id] = {
+                    'queue': q, 'device_id': did, 'conn_token': token, 'delivered': False,
+                    'deadline': deadline}
+                self._agent_outbound[did].append(
+                    {'id': cmd_id, 'command': command, 'args': args or {}})
 
         if not online:
-            self._pop_inflight(cmd_id)
             self.update_device_command(cmd_id, status=DeviceCommand.STATUS_FAILED,
-                                       error='AGENT_OFFLINE')
+                                       error='AGENT_OFFLINE', completed_at=time.time())
             return self.get_device_command(cmd_id)
 
         self.update_device_command(cmd_id, status=DeviceCommand.STATUS_RUNNING,
                                    started_at=time.time())
         try:
-            outcome = q.get(timeout=timeout)
+            outcome = q.get(timeout=max(0, deadline - time.monotonic()))
         except Empty:
-            self._pop_inflight(cmd_id)
-            # Leave the command in the outbound queue removed so a late poll doesn't resend.
-            self._discard_outbound(did, cmd_id)
-            self.update_device_command(cmd_id, status=DeviceCommand.STATUS_TIMEOUT,
-                                       error=f'timeout after {timeout}s',
-                                       completed_at=time.time())
-            return self.get_device_command(cmd_id)
+            with self._agent_registry_lock:
+                self._agent_inflight.pop(cmd_id, None)
+                self._discard_outbound(did, cmd_id)
+                try:
+                    outcome = q.get_nowait()
+                except Empty:
+                    outcome = None
+            if outcome is None:
+                self.update_device_command(cmd_id, status=DeviceCommand.STATUS_TIMEOUT,
+                                           error=f'timeout after {timeout}s', completed_at=time.time())
+                return self.get_device_command(cmd_id)
 
         self._pop_inflight(cmd_id)
         if outcome.get('error'):
@@ -312,37 +317,40 @@ class AgentDeviceMixin:
                                        completed_at=time.time())
         return self.get_device_command(cmd_id)
 
-    def resolve_device_command(self, command_id, result=None, error=None):
-        """Agent-posted result for an in-flight (or already-terminal) command."""
+    def resolve_device_command(self, command_id, result=None, error=None, *, device_id=None):
+        """Acknowledge a delivered command on the connection that collected it."""
         self._ensure_agent_registry()
         with self._agent_registry_lock:
             entry = self._agent_inflight.get(command_id)
-        if entry is not None:
-            try:
+            if entry is not None:
+                state = self._agent_device_states.get(entry['device_id']) or {}
+                if (device_id is not None and device_id != entry['device_id']
+                        or not entry['delivered'] or state.get('conn_token') != entry['conn_token']
+                        or not state.get('online') or time.monotonic() > entry['deadline']):
+                    return False
+                if entry.get('answered'):
+                    return True
                 entry['queue'].put_nowait({'result': result, 'error': error})
-            except Exception:
-                pass
-            return True
-        # No waiter (already timed out / reaped) — still record the late result durably.
+                entry['answered'] = True
+                return True
         row = self.get_device_command(command_id)
-        if not row:
-            return False
-        if row['status'] not in DeviceCommand.TERMINAL_STATUSES:
-            self.update_device_command(
-                command_id,
-                status=DeviceCommand.STATUS_FAILED if error else DeviceCommand.STATUS_COMPLETED,
-                result=result, error=error, completed_at=time.time())
-        return True
+        return bool(row and (device_id is None or row['device_id'] == device_id)
+                    and row['status'] in DeviceCommand.TERMINAL_STATUSES)
 
     def drain_outbound_commands(self, device_id, max_commands=10):
         """Return (and remove) queued commands for the agent to execute on this poll."""
         self._ensure_agent_registry()
-        did = self._resolve_agent_device_id(device_id)
         out = []
         with self._agent_registry_lock:
-            dq = self._agent_outbound.get(did)
+            state = self._agent_device_states.get(device_id) or {}
+            dq = self._agent_outbound.get(device_id)
             while dq and len(out) < max_commands:
-                out.append(dq.popleft())
+                command = dq.popleft()
+                entry = self._agent_inflight.get(command['id'])
+                if (entry and entry['device_id'] == device_id and state.get('online')
+                        and state['conn_token'] == entry['conn_token'] and time.monotonic() <= entry['deadline']):
+                    entry['delivered'] = True
+                    out.append(command)
         return out
 
     def _discard_outbound(self, device_id, command_id):
@@ -366,16 +374,15 @@ class AgentDeviceMixin:
                     continue
                 if conn_token is not None and entry.get('conn_token') != conn_token:
                     continue
-                to_fail.append((cid, entry))
+                if not entry.get('answered'):
+                    to_fail.append((cid, entry))
                 self._agent_inflight.pop(cid, None)
-            # Drop any still-queued outbound commands for a dead connection.
-            if conn_token is not None:
-                self._agent_outbound.pop(device_id, None)
-        for cid, entry in to_fail:
-            try:
+            # A new connection can enqueue before the old generation's cleanup.
+            dq = self._agent_outbound.get(device_id)
+            if dq:
+                self._agent_outbound[device_id] = collections.deque(c for c in dq if c['id'] in self._agent_inflight)
+            for _, entry in to_fail:
                 entry['queue'].put_nowait({'error': reason})
-            except Exception:
-                pass
 
     # -----------------------------------------------------------
     # DeviceCommand persistence (audit trail)
@@ -389,6 +396,14 @@ class AgentDeviceMixin:
             s.add(row)
             s.flush()
             return row.id
+
+    def reconcile_agent_commands(self):
+        """At server boot, close commands whose in-memory connection no longer exists."""
+        with session_scope() as session:
+            return session.query(DeviceCommand).filter(DeviceCommand.status.in_(
+                (DeviceCommand.STATUS_PENDING, DeviceCommand.STATUS_RUNNING))).update(
+                    {"status": DeviceCommand.STATUS_FAILED, "error": "HOST_RESTARTED",
+                     "completed_at": time.time()}, synchronize_session=False)
 
     def update_device_command(self, command_id, **fields):
         with session_scope() as s:
@@ -441,7 +456,7 @@ class AgentDeviceMixin:
     def get_agent_secret(self, device_id):
         """Return the active (and pending, if rotating) secret for a device."""
         with session_scope() as s:
-            row = s.get(AgentDevice, self._resolve_agent_device_id(device_id))
+            row = s.get(AgentDevice, device_id)
             if not row:
                 return None
             return {'secret': row.secret, 'secret_pending': row.secret_pending}
@@ -512,7 +527,7 @@ class AgentDeviceMixin:
             ts = float(timestamp)
         except (TypeError, ValueError):
             return _fail('bad timestamp')
-        if abs(now - ts) > window:
+        if not math.isfinite(ts) or abs(now - ts) > window:
             return _fail('timestamp outside window')
 
         # Signature — validated BEFORE the nonce is consumed.
@@ -574,7 +589,13 @@ class AgentDeviceMixin:
 
     def get_agent_capabilities(self, device_id):
         state = self.find_agent_device(device_id)
-        return (state or {}).get('capabilities', {}) or {}
+        if state:
+            return state.get('capabilities') or {}
+        # A newly claimed installation can advertise capabilities before its
+        # first signed registration establishes a live connection.
+        with session_scope() as s:
+            row = s.get(AgentDevice, device_id)
+            return normalize_capabilities(row.capabilities) if row else {}
 
     # -----------------------------------------------------------
     # Persistence helpers

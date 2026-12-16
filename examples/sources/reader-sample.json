@@ -1,0 +1,8 @@
+{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "DeviceKit Reader examples",
+  "items": [
+    {"id": "field-notes", "title": "Field Notes", "url": "https://example.org/reader/field-notes"},
+    {"id": "reading-list", "title": "Reading List", "url": "https://example.org/reader/reading-list"}
+  ]
+}

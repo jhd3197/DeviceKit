@@ -83,6 +83,7 @@ def _scope_allows(scopes, feature, action):
 # matrix governs the main resource families.
 _PATH_FEATURES = (
     ("/agent-devices", "agents"),
+    ("/agent-device/", "agents"),
     ("/enrollment", "agents"),
     ("/pairing", "agents"),
     ("/device-commands", "devices"),

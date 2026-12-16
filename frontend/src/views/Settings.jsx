@@ -1,17 +1,10 @@
-// Settings shell (plan 12).
-//
-// A left tab nav + a single active pane, with the selected tab living in the URL
-// (`/settings/:tab`) so every pane is linkable and browser-navigable. Loads the durable
-// settings object once (`GET /settings`) and hands each pane `settings` + a `save(patch)`
-// that PUTs just the changed keys and merges the fresh object back. Tabs are declared in
-// one registry so adding a pane is a single entry; they group into labelled sections.
-import React, { useCallback, useEffect, useState } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import React, { useCallback, useEffect, useState, useRef } from 'react'
+import { Link, useParams, useNavigate } from 'react-router-dom'
 import {
   Settings as SettingsIcon,
   KeyRound,
   Info,
-  Loader2,
+  ArrowLeft, Search, X, ChevronRight, RotateCw,
   Sparkles,
   MonitorPlay,
   Package,
@@ -45,153 +38,183 @@ import Vault from '../components/settings/Vault'
 import AuditLog from '../components/settings/AuditLog'
 import Security from '../components/settings/Security'
 
-// Pane that hosts extension-contributed settings forms (plan 04's `settings.panels` slot).
-// Host settings + save are forwarded so a schema-driven form can read/write them.
+import { Pane as SettingsPane } from '../components/settings/fields'
+import { SETTINGS_INDEX } from '../data/settingsIndex'
+import Logo from '../components/Logo'
+import './Settings.css'
+
 function ExtensionPanels({ settings, save }) {
   return (
-    <div className="max-w-2xl">
-      <div className="mb-6">
-        <h2 className="text-lg font-bold tracking-tight">Extensions</h2>
-        <p className="text-xs text-zinc-500 mt-1">Settings contributed by installed extensions.</p>
-      </div>
+    <SettingsPane title="Extensions" description="Preferences from installed extensions.">
       <ExtensionSlot name="settings.panels" settings={settings} save={save} className="space-y-6" />
+    </SettingsPane>
+  )
+}
+
+const GROUPS = [
+  ['Instance', [
+    ['general', 'General', SettingsIcon, General],
+    ['appearance', 'Appearance', Palette, Appearance],
+    ['notifications', 'Notifications', Bell, NotificationsPane],
+    ['workspaces', 'Workspaces', Building2, Workspaces],
+  ]],
+  ['Devices & automation', [
+    ['streaming', 'Streaming', MonitorPlay, Streaming],
+    ['ai', 'AI models', Sparkles, AiSettings],
+    ['bundles', 'Debug bundles', Package, Bundles],
+    ['extensions', 'Extensions', Puzzle, ExtensionPanels],
+  ]],
+  ['Access & security', [
+    ['account', 'Account & 2FA', ShieldCheck, Security],
+    ['api', 'Browser API key', KeyRound, ApiAccess],
+    ['users', 'Users', UsersIcon, Users, true],
+    ['apikeys', 'Server API keys', KeyRound, ApiKeysPane, true],
+    ['vault', 'Secrets vault', Lock, Vault, true],
+    ['audit', 'Audit log', History, AuditLog, true],
+  ]],
+  ['Support', [['about', 'About', Info, About]]],
+]
+
+function SettingsSearch({ tabs, isAdmin, settings }) {
+  const [query, setQuery] = useState('')
+  const input = useRef(null)
+  const navigate = useNavigate()
+  const words = query.trim().toLowerCase().split(/\s+/)
+  const results = SETTINGS_INDEX.flatMap(entry => {
+    const tab = tabs.find(([id]) => id === entry.tab)
+    if (!tab || (entry.adminOnly && !isAdmin)) return []
+    const text = [entry.label, entry.keywords, tab[1], entry.description].join(' ').toLowerCase()
+    if (!words.every(w => text.includes(w))) return []
+    const hub = settings?.['ai.backend'] === 'hub'
+    const hidden = (entry.id === 'ai-hub-url' && !hub) || (entry.id === 'ai-provider-keys' && hub)
+    const target = hidden ? 'ai-backend' : entry.id
+    return [{ ...entry, group: tab[1], to: `/settings/${entry.tab}?focus=setting:${target}` }]
+  })
+
+  useEffect(() => {
+    function shortcut(event) {
+      if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey ||
+          event.target.closest('input, textarea, select, [contenteditable], dialog')) return
+      event.preventDefault()
+      input.current.focus()
+    }
+    document.addEventListener('keydown', shortcut)
+    return () => document.removeEventListener('keydown', shortcut)
+  }, [])
+
+  return (
+    <div className="settings-search" onBlur={e => {
+      if (!e.currentTarget.contains(e.relatedTarget)) setQuery('')
+    }} onKeyDown={e => {
+      if (e.key === 'Escape') { setQuery(''); input.current.focus() }
+      if (e.key === 'Enter' && e.target === input.current && results.length && query.trim()) {
+        navigate(results[0].to)
+        setQuery('')
+      }
+      if (['ArrowDown', 'ArrowUp'].includes(e.key)) {
+        e.preventDefault()
+        const items = Array.from(e.currentTarget.querySelectorAll('input, a'))
+        items[(items.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus()
+      }
+    }}>
+      <Search size={16} />
+      <input ref={input} aria-label="Search settings" placeholder="Search settings" value={query}
+        onChange={e => setQuery(e.target.value)} />
+      {query ? <button aria-label="Clear search" onClick={() => { setQuery(''); input.current.focus() }}><X size={16} /></button> : <kbd>/</kbd>}
+      {query.trim() && (
+        <div className="settings-results">
+          {!results.length && <p role="status" className="p-3">No matching settings</p>}
+          {results.map(r => (
+            <Link key={r.id} to={r.to} onClick={() => setQuery('')}>
+              <span>{r.label}</span><small>{r.group}</small><ChevronRight size={14} />
+            </Link>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
 
-// Tab registry. `section` groups items in the nav; `component` receives { settings, save }.
-// `admin: true` tabs (plan 20) only render for an admin principal.
-const TABS = [
-  { id: 'general', label: 'General', icon: SettingsIcon, section: 'Workspace', component: General },
-  { id: 'api', label: 'API Access', icon: KeyRound, section: 'Workspace', component: ApiAccess },
-  { id: 'account', label: 'Account & 2FA', icon: ShieldCheck, section: 'Access & Security', component: Security },
-  { id: 'users', label: 'Users', icon: UsersIcon, section: 'Access & Security', component: Users, admin: true },
-  { id: 'apikeys', label: 'API Keys', icon: Lock, section: 'Access & Security', component: ApiKeysPane, admin: true },
-  { id: 'workspaces', label: 'Workspaces', icon: Building2, section: 'Access & Security', component: Workspaces },
-  { id: 'vault', label: 'Secrets Vault', icon: Lock, section: 'Access & Security', component: Vault, admin: true },
-  { id: 'audit', label: 'Audit Log', icon: History, section: 'Access & Security', component: AuditLog, admin: true },
-  { id: 'ai', label: 'AI', icon: Sparkles, section: 'Devices & AI', component: AiSettings },
-  { id: 'streaming', label: 'Streaming', icon: MonitorPlay, section: 'Devices & AI', component: Streaming },
-  { id: 'bundles', label: 'Debug Bundles', icon: Package, section: 'Devices & AI', component: Bundles },
-  { id: 'notifications', label: 'Notifications', icon: Bell, section: 'Devices & AI', component: NotificationsPane },
-  { id: 'appearance', label: 'Appearance', icon: Palette, section: 'Personalization', component: Appearance },
-  { id: 'about', label: 'About', icon: Info, section: 'Workspace', component: About },
-]
-
-// The extension-panels tab only appears when an installed extension targets the slot.
-const EXTENSION_TAB = {
-  id: 'extensions',
-  label: 'Extensions',
-  icon: Puzzle,
-  section: 'Personalization',
-  component: ExtensionPanels,
-}
-
-const SECTION_ORDER = ['Workspace', 'Access & Security', 'Devices & AI', 'Personalization']
-
-function groupTabs(tabs) {
-  const bySection = new Map()
-  for (const t of tabs) {
-    if (!bySection.has(t.section)) bySection.set(t.section, [])
-    bySection.get(t.section).push(t)
-  }
-  return [...bySection.entries()].sort(
-    (a, b) => SECTION_ORDER.indexOf(a[0]) - SECTION_ORDER.indexOf(b[0])
-  )
-}
-
-export default function Settings() {
+export default function Settings({ backTo = '/' }) {
   const { tab } = useParams()
   const navigate = useNavigate()
   const { envelope } = useContributions()
   const { isAdmin } = useAuth()
-  // Palette settings deep-links (plan 26): reads ?focus=setting:<id> and hands panes a
-  // register(id) they attach to their cards so the target scrolls into view and flashes.
   const { register } = useSettingFocus()
   const [settings, setSettings] = useState(null)
-  const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
-
-  // Only surface the Extensions tab when something actually contributes to the slot.
-  const hasExtensionPanels = (envelope.widgets || []).some((w) => w.slot === 'settings.panels')
-  // Admin-only tabs (plan 20) are hidden from non-admin principals.
-  const visibleTabs = TABS.filter((t) => !t.admin || isAdmin)
-  const tabs = hasExtensionPanels ? [...visibleTabs, EXTENSION_TAB] : visibleTabs
-
-  const activeId = tabs.some((t) => t.id === tab) ? tab : tabs[0].id
-  const active = tabs.find((t) => t.id === activeId)
+  const [attempt, setAttempt] = useState(0)
+  const hasExtensions = envelope.widgets?.some(w => w.slot === 'settings.panels')
+  const groups = GROUPS.map(([label, items]) => [label, items.filter(([id, , , , admin]) =>
+    (!admin || isAdmin) && (id !== 'extensions' || hasExtensions)
+  )])
+  const tabs = groups.flatMap(([, items]) => items)
+  const [activeId, , , ActivePane] = tabs.find(([id]) => id === tab) || tabs[0]
 
   useEffect(() => {
     let alive = true
-    api
-      .getSettings()
-      .then((r) => alive && setSettings(r.settings || {}))
-      .catch((e) => alive && setError(e.message || 'Failed to load settings'))
-      .finally(() => alive && setLoading(false))
-    return () => {
-      alive = false
-    }
-  }, [])
+    setError(null)
+    api.getSettings()
+      .then(r => { if (alive) setSettings(r.settings || {}) })
+      .catch(e => { if (alive) setError(e.message || 'Could not load settings') })
+    return () => { alive = false }
+  }, [attempt])
 
-  // Persist just the changed keys and merge the server's fresh object back in.
-  const save = useCallback(async (patch) => {
+  const save = useCallback(async patch => {
     const r = await api.updateSettings(patch)
     setSettings(r.settings || {})
     return r.settings
   }, [])
 
-  // Normalize a bare /settings or an unknown tab to the canonical first tab.
   useEffect(() => {
-    if (!loading && tab !== activeId) navigate(`/settings/${activeId}`, { replace: true })
-  }, [loading, tab, activeId, navigate])
-
-  const grouped = groupTabs(tabs)
-  const Pane = active.component
+    if ((settings || error) && tab !== activeId) navigate(`/settings/${activeId}`, { replace: true })
+  }, [settings, error, tab, activeId, navigate])
 
   return (
-    <div className="flex-1 overflow-hidden flex flex-col">
-      {/* Header */}
-      <div className="border-b border-main px-8 py-6">
-        <h1 className="text-xl font-bold tracking-tight">Settings</h1>
-        <p className="text-xs text-zinc-500 mt-1">Configure this DeviceKit instance.</p>
-      </div>
-
-      <div className="flex-1 flex overflow-hidden">
-        {/* Left tab nav */}
-        <nav className="w-56 border-r border-main p-4 overflow-y-auto shrink-0">
-          {grouped.map(([section, items]) => (
-            <div key={section} className="mb-6">
-              <p className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest px-3 mb-2">
-                {section}
-              </p>
-              {items.map((t) => (
-                <button
-                  key={t.id}
-                  onClick={() => navigate(`/settings/${t.id}`)}
-                  className={`w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-md transition-colors ${
-                    t.id === activeId
-                      ? 'bg-hover text-strong'
-                      : 'text-zinc-400 hover:text-strong hover:bg-hover'
-                  }`}
-                >
-                  <t.icon className="w-4 h-4" />
-                  {t.label}
-                </button>
+    <div className="settings-page">
+      <header className="settings-top">
+        <Link to={backTo} className="settings-back" aria-label="Back to app" title="Back to app">
+          <ArrowLeft size={18} />
+        </Link>
+        <Logo size={30} className="shrink-0" />
+        <h1 className="text-lg font-semibold tracking-tight">Settings</h1>
+        <SettingsSearch tabs={tabs} isAdmin={isAdmin} settings={settings} />
+      </header>
+      <div className="settings-layout">
+        <nav className="settings-nav" aria-label="Settings">
+          {groups.map(([section, items]) => (
+            <div key={section}>
+              <h2>{section}</h2>
+              {items.map(([id, label, Icon]) => (
+                <Link key={id} to={`/settings/${id}`} aria-current={id === activeId ? 'page' : undefined}>
+                  <Icon size={16} />{label}
+                </Link>
               ))}
             </div>
           ))}
         </nav>
-
-        {/* Active pane */}
-        <div className="flex-1 overflow-y-auto p-8">
-          {loading ? (
-            <p className="text-zinc-500 text-sm flex items-center gap-2">
-              <Loader2 className="w-4 h-4 animate-spin" /> Loading settings…
-            </p>
-          ) : error ? (
-            <p className="text-red-400 text-sm">{error}</p>
+        <select className="settings-picker" aria-label="Settings section" value={activeId}
+          onChange={e => navigate(`/settings/${e.target.value}`)}>
+          {groups.map(([section, items]) => (
+            <optgroup label={section} key={section}>
+              {items.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </optgroup>
+          ))}
+        </select>
+        <div className="settings-content">
+          {error && activeId !== 'api' ? (
+            <div role="alert" className="settings-inner space-y-4">
+              <p>Could not load settings. {error}</p>
+              <button className="settings-button" onClick={() => setAttempt(n => n + 1)}><RotateCw size={15} />Retry</button>
+              <Link className="block underline" to="/settings/api">Check browser API key</Link>
+            </div>
+          ) : !settings && activeId !== 'api' ? (
+            <div className="settings-inner space-y-5 motion-safe:animate-pulse" role="status" aria-label="Loading settings">
+              <div className="w-40 h-8 bg-hover rounded" /><div className="h-44 bg-hover rounded-xl" />
+            </div>
           ) : (
-            <Pane settings={settings} save={save} register={register} />
+            <ActivePane settings={settings} save={save} register={register} loadError={error}
+              onKeySaved={() => setAttempt(n => n + 1)} />
           )}
         </div>
       </div>

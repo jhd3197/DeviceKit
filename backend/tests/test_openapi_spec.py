@@ -9,7 +9,7 @@ from flask import Flask
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
-from devicekit.routes import api_v1, automations, device_control, health
+from devicekit.routes import agent_devices, api_v1, automations, device_control, health
 from devicekit.services.openapi import generate_openapi
 
 
@@ -22,7 +22,7 @@ def app():
     app = Flask(__name__)
     limiter = Limiter(get_remote_address, app=app, default_limits=[], storage_uri="memory://")
     host = _Host()
-    for module in (api_v1, health, device_control, automations):
+    for module in (api_v1, health, device_control, automations, agent_devices):
         app.register_blueprint(module.make_blueprint(host, limiter))
         if module is not api_v1:
             bp = module.make_blueprint(host, limiter)
@@ -83,6 +83,14 @@ def test_public_paths_marked(spec):
     assert "401" not in health_op["responses"]
     gated = spec["paths"]["/api/v1/devices/{device_id}/tap"]["post"]
     assert "401" in gated["responses"] and "403" in gated["responses"]
+
+
+def test_agent_protocol_and_operator_views_have_distinct_credentials(spec):
+    paths = spec["paths"]
+    poll = paths["/api/v1/agent-device/{device_id}/commands"]["get"]
+    assert poll["security"] == [{"AgentToken": []}] and "x-required-scope" not in poll
+    dispatch = paths["/api/v1/agent-device/{device_id}/dispatch"]["post"]
+    assert dispatch["x-required-scope"] == "agents:write" and "security" not in dispatch
 
 
 def test_docstrings_become_summaries(app, spec):

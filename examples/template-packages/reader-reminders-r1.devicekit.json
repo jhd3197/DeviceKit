@@ -1,0 +1,31 @@
+{
+  "format": "devicekit-template/5",
+  "slug": "reader-reminders",
+  "release": 1,
+  "recipe": {
+    "name": "Collect Reader reminders",
+    "account_role": "reader-profile",
+    "inputs": {
+      "1.source_id": {
+        "type": "reader-reminder-source",
+        "required": true
+      }
+    },
+    "steps": [
+      {
+        "id": "s1",
+        "type": "collect_reader_reminders",
+        "config": {
+          "source_id": {
+            "$input": "1.source_id"
+          }
+        }
+      }
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {
+    "collect_reader_reminders": null
+  }
+}

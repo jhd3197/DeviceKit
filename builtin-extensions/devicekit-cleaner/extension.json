@@ -1,0 +1,54 @@
+{
+  "name": "devicekit-cleaner",
+  "display_name": "Cleaner",
+  "version": "1.0.0",
+  "category": "utility",
+  "description": "Finds apps you probably don't want on a connected phone (games that installed themselves, carrier ad apps, apps nobody opens) and removes the ones you tick. It is not an antivirus and does not look for malware. The scan only reads over adb and never touches the screen. Nothing is removed until you confirm a list by name, and apps the phone or DeviceKit needs are refused.",
+  "author": "Juan Denis",
+  "permissions": ["adb"],
+  "min_devicekit_version": "1.0.0",
+
+  "entry_point": "routes:bp",
+  "url_prefix": "/ext/devicekit-cleaner",
+  "models": "models:register",
+  "lifecycle": { "install": "lifecycle:on_install", "uninstall": "lifecycle:on_uninstall" },
+
+  "jobs": [
+    { "kind": "devicekit_cleaner.weekly", "handler": "weekly:tick" }
+  ],
+  "schedules": [
+    {
+      "name": "devicekit-cleaner-weekly",
+      "kind": "devicekit_cleaner.weekly",
+      "interval_seconds": 86400,
+      "startup_delay_seconds": 600,
+      "max_attempts": 1
+    }
+  ],
+
+  "config_schema": {
+    "weekly_check": { "type": "boolean", "label": "Weekly check: notify me when a new app installed itself (never removes anything)", "secret": false },
+    "unused_days": { "type": "number", "label": "Days without use before an app counts as not used (default 90)", "secret": false }
+  },
+
+  "contributions": {
+    "nav": [
+      {
+        "id": "cleaner",
+        "label": "Cleaner",
+        "route": "/x/cleaner",
+        "section": "Extensions",
+        "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 6h18\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/><path d=\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/><path d=\"M9 12l6 6\"/><path d=\"M15 12l-6 6\"/></svg>"
+      }
+    ],
+    "routes": [
+      { "path": "/x/cleaner", "component": "CleanerPage" }
+    ],
+    "widgets": [
+      { "slot": "node-detail.tabs", "component": "CleanerTab" }
+    ],
+    "page_titles": {
+      "/x/cleaner": "Cleaner"
+    }
+  }
+}

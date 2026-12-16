@@ -7,7 +7,7 @@ plan 07 (Agent Security & Fleet Registry): carries the per-device HMAC ``secret`
 enrollment (plus pending-secret columns for zero-downtime key rotation), the advertised
 ``capabilities`` map, and the last source IP for anomaly logging.
 """
-from sqlalchemy import Column, String, Float, Integer, Boolean, JSON
+from sqlalchemy import Column, String, Float, Integer, Boolean, JSON, ForeignKey, UniqueConstraint
 
 from devicekit.db import Base
 
@@ -57,3 +57,28 @@ class AgentDevice(Base):
             "last_ip": self.last_ip,
             "workspace_id": self.workspace_id,
         }
+
+
+class AgentScreenLink(Base):
+    """A local ADB transport and an enrolled installation proved by a fresh challenge."""
+    __tablename__ = "agent_screen_links"
+    __table_args__ = (UniqueConstraint("identity", "user_serial", name="uq_agent_screen_profile"),)
+    agent_id = Column(String, ForeignKey("agent_devices.device_id", ondelete="CASCADE"), primary_key=True)
+    owner_scope = Column(String, nullable=False, index=True)
+    generation = Column(String, nullable=False, unique=True)
+    identity = Column(String, nullable=False)
+    device = Column(String, nullable=False)
+    android_user = Column(Integer, nullable=False)
+    user_serial = Column(Integer, nullable=False)
+    version_code = Column(Integer, nullable=False)
+    key_epoch = Column(String, nullable=False)
+    verified_at = Column(Float, nullable=False)
+
+
+class AndroidShareReceipt(Base):
+    """Prevent a confirmed phone share from reaching two sources after a lost acknowledgment."""
+    __tablename__ = "android_share_receipts"
+    key_epoch = Column(String, primary_key=True)
+    item_id = Column(String, primary_key=True)
+    source_id = Column(String, nullable=False)
+    received_at = Column(Float, nullable=False)

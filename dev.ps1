@@ -1,7 +1,7 @@
 # DeviceKit - dev helper
 #
 # Usage:
-#   .\dev.ps1              Start backend + frontend in separate windows
+#   .\dev.ps1              Start backend + frontend in this terminal
 #   .\dev.ps1 backend      Start only the backend (in this window)
 #   .\dev.ps1 frontend     Start only the frontend (in this window)
 #   .\dev.ps1 test         Run backend tests (extra args go to pytest)
@@ -17,6 +17,10 @@ param(
 )
 
 $root = $PSScriptRoot
+$interpreter = 'python'
+if (!$env:VIRTUAL_ENV -and (Test-Path -LiteralPath "$root\backend\.venv\Scripts\python.exe")) {
+    $interpreter = "$root\backend\.venv\Scripts\python.exe"
+}
 
 # Add ADB to PATH if not already available
 if (-not (Get-Command adb -ErrorAction SilentlyContinue)) {
@@ -45,7 +49,7 @@ switch ($Command) {
     }
     'backend' {
         Set-Location "$root\backend"
-        python app.py
+        & $interpreter app.py
     }
     'frontend' {
         Set-Location "$root\frontend"
@@ -58,28 +62,25 @@ switch ($Command) {
         Write-Host '  Frontend : http://localhost:7318'
         Write-Host ''
 
-        Start-Process pwsh -WorkingDirectory "$root\backend" `
-            -ArgumentList '-NoExit', '-Command', 'python app.py'
-
-        # Wait for the backend to answer /health before opening the frontend,
-        # so the first page load doesn't race the boot.
-        Write-Host 'Waiting for backend...' -NoNewline
-        for ($i = 0; $i -lt 30; $i++) {
-            try {
-                $null = Invoke-WebRequest -Uri 'http://127.0.0.1:7317/health' -TimeoutSec 2 -UseBasicParsing
-                Write-Host ' ready.'
-                break
+        $backend = Start-Process -FilePath $interpreter -WorkingDirectory "$root\backend" -ArgumentList 'app.py' -NoNewWindow -PassThru
+        try {
+            for ($i = 0; $i -lt 30; $i++) {
+                if ($backend.HasExited) { throw "Backend exited with code $($backend.ExitCode)" }
+                try {
+                    $null = Invoke-WebRequest -Uri 'http://127.0.0.1:7317/health' -TimeoutSec 2 -UseBasicParsing
+                    break
+                } catch {
+                    Start-Sleep -Seconds 1
+                }
             }
-            catch {
-                Write-Host '.' -NoNewline
-                Start-Sleep -Seconds 1
+            Write-Host 'Press Ctrl+C to stop both servers.'
+            npm.cmd --prefix "$root\frontend" run dev
+        } finally {
+            if (!$backend.HasExited) {
+                if ($PSVersionTable.PSVersion.Major -ge 7) { $backend.Kill($true) }
+                else { taskkill.exe /PID $backend.Id /T /F | Out-Null }
             }
+            $backend.Dispose()
         }
-
-        Start-Process pwsh -WorkingDirectory "$root\frontend" `
-            -ArgumentList '-NoExit', '-Command', 'npm run dev'
-
-        Write-Host 'Both servers started in separate windows.'
-        Write-Host 'Close those windows to stop the servers.'
     }
 }

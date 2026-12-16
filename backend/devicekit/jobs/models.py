@@ -17,7 +17,7 @@ matches the ``time.time()`` convention the rest of the API uses.
 """
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import Column, String, Integer, Boolean, Text, DateTime
 
@@ -25,7 +25,9 @@ from devicekit.db import Base
 
 
 def _epoch(dt):
-    return dt.timestamp() if dt else None
+    if dt is None:
+        return None
+    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
 
 
 class Job(Base):
@@ -61,6 +63,7 @@ class Job(Base):
 
     correlation_id = Column(String(64), nullable=True, index=True)
     queue_message_id = Column(String(36), nullable=True)
+    visibility_scope = Column(String, nullable=True, index=True)
 
     scheduled_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
@@ -111,6 +114,7 @@ class Job(Base):
             "owner_type": self.owner_type,
             "owner_id": self.owner_id,
             "scheduled_job_id": self.scheduled_job_id,
+            "visibility_scope": self.visibility_scope,
             "correlation_id": self.correlation_id,
             "result": self.get_result(),
             "error_message": self.error_message,
@@ -127,6 +131,7 @@ class Job(Base):
 
 class ScheduledJob(Base):
     __tablename__ = "scheduled_jobs"
+    visibility_scope = Column(String, nullable=True, index=True)
 
     SCHEDULE_INTERVAL = "interval"
     SCHEDULE_CRON = "cron"
@@ -163,6 +168,11 @@ class ScheduledJob(Base):
     def compute_next_run(self, base=None):
         base = base or datetime.utcnow()
         if self.schedule_kind == self.SCHEDULE_CRON and self.cron:
+            if self.kind == "automation.trigger.cron":
+                calendar = self.get_payload().get("calendar")
+                if calendar:
+                    from devicekit.services.workflow_calendar import WorkflowCalendar
+                    return WorkflowCalendar.parse(calendar).next_utc(base)
             try:
                 from croniter import croniter
                 if croniter.is_valid(self.cron):
@@ -181,6 +191,8 @@ class ScheduledJob(Base):
             "schedule_kind": self.schedule_kind,
             "interval_seconds": self.interval_seconds,
             "cron": self.cron,
+            "timezone": (self.get_payload().get("calendar") or {}).get("timezone", "UTC")
+                        if self.kind == "automation.trigger.cron" else "UTC",
             "enabled": bool(self.enabled),
             "max_attempts": self.max_attempts,
             "owner_type": self.owner_type,

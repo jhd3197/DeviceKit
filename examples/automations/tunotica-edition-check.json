@@ -1,0 +1,8 @@
+{
+  "name": "Check Tunotica edition",
+  "description": "Read the configured piezas feed and verify the source date in the publication time zone.",
+  "tags": ["tunotica", "feed"],
+  "steps": [
+    { "type": "whatsapp_check_edition", "label": "Check today's edition", "config": { "post_key": "piezas" } }
+  ]
+}

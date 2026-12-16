@@ -116,7 +116,8 @@ def _field_from_param(key, schema):
         field["default"] = schema["default"]
     options = schema.get("options")
     if options:
-        field["options"] = [{"label": str(o), "value": str(o)} for o in options]
+        labels = schema.get("optionNames") or {}
+        field["options"] = [{"label": labels.get(str(o), str(o)), "value": str(o)} for o in options]
     return field
 
 
@@ -151,7 +152,8 @@ def step_type_to_node_def(type_name, spec):
         "integrationId": "devicekit",
         "operationName": spec.get("label", type_name),
         "inputs": [{"key": "in", "label": "In", "type": "any"}],
-        "outputs": [{"key": "out", "label": "Output", "type": "any"}],
+        "outputs": [{"key": "out", "label": "Output", "type": "object", "schema": spec["output_schema"]}
+                    if spec.get("output_schema") else {"key": "out", "label": "Output", "type": "any"}],
         "fields": fields,
         # Non-tramo extra: the picker groups DeviceKit ops by their step category.
         "group": spec.get("category", "Other"),

@@ -2,9 +2,11 @@
 import time
 import requests
 import logging
+from functools import wraps
 from flask import Blueprint, jsonify, request, Response
 
 from devicekit.services.scopes import require_scope
+from devicekit.services.workflow_screen import ScreenUnavailable, external_screen
 
 logger = logging.getLogger(__name__)
 
@@ -12,9 +14,20 @@ logger = logging.getLogger(__name__)
 def make_blueprint(client, limiter):
     bp = Blueprint('device_control', __name__)
 
+    def reserve_screen(handler):
+        @wraps(handler)
+        def guarded(device_id):
+            try:
+                with external_screen(client, device_id):
+                    return handler(device_id)
+            except ScreenUnavailable as exc:
+                return jsonify(error=str(exc)), 409
+        return guarded
+
     @bp.route('/devices/<device_id>/adb', methods=['POST'])
     @limiter.limit("30 per minute")
     @require_scope('devices:command')
+    @reserve_screen
     def device_adb(device_id):
         data = request.get_json(silent=True) or {}
         command = data.get('command', '')
@@ -30,6 +43,7 @@ def make_blueprint(client, limiter):
     @bp.route('/devices/<device_id>/reboot', methods=['POST'])
     @limiter.limit("5 per minute")
     @require_scope('devices:command')
+    @reserve_screen
     def device_reboot(device_id):
         try:
             client.reboot_device(device=device_id)
@@ -51,6 +65,7 @@ def make_blueprint(client, limiter):
 
     @bp.route('/devices/<device_id>/tap', methods=['POST'])
     @require_scope('devices:command')
+    @reserve_screen
     def device_tap(device_id):
         data = request.get_json(silent=True) or {}
         x = data.get('x')
@@ -66,6 +81,7 @@ def make_blueprint(client, limiter):
 
     @bp.route('/devices/<device_id>/press', methods=['POST'])
     @require_scope('devices:command')
+    @reserve_screen
     def device_press(device_id):
         data = request.get_json(silent=True) or {}
         action = data.get('action')
@@ -80,6 +96,7 @@ def make_blueprint(client, limiter):
 
     @bp.route('/devices/<device_id>/swipe', methods=['POST'])
     @require_scope('devices:command')
+    @reserve_screen
     def device_swipe(device_id):
         data = request.get_json(silent=True) or {}
         duration = int(data.get('duration', 400))

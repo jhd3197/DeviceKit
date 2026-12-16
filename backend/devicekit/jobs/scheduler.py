@@ -8,10 +8,7 @@ Flask app context needed.
 """
 import logging
 import threading
-import time
 
-from devicekit.db import session_scope
-from devicekit.jobs.models import ScheduledJob
 from devicekit.jobs.service import ScheduledJobService
 
 logger = logging.getLogger(__name__)
@@ -22,41 +19,43 @@ class JobScheduler:
         self.running = False
         self.tick_seconds = tick_seconds
         self._thread = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
 
     def start(self):
-        if self.running:
-            return
-        self.running = True
-        self._thread = threading.Thread(target=self._run, daemon=True, name="job-scheduler")
-        self._thread.start()
+        with self._lock:
+            if self.running:
+                return
+            self.running = True
+            self._stop = threading.Event()
+            self._thread = threading.Thread(target=self._run, args=(self._stop,), daemon=True, name="job-scheduler")
+            self._thread.start()
         logger.info("Job scheduler started")
 
     def stop(self):
-        self.running = False
+        with self._lock:
+            self.running = False
+            self._stop.set()
+            thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join()
 
-    def _run(self):
-        while self.running:
+    def _run(self, stop):
+        while not stop.is_set():
             try:
                 self.tick()
             except Exception as e:  # pragma: no cover - defensive
                 logger.error(f"Job scheduler error: {e}")
-            time.sleep(self.tick_seconds)
+            stop.wait(self.tick_seconds)
 
     def tick(self):
         """Enqueue all due schedules. Returns the number fired. Test-callable."""
         fired = 0
         for scheduled in ScheduledJobService.due():
             try:
-                ScheduledJobService.fire(scheduled["id"])
-                fired += 1
+                if ScheduledJobService.fire(scheduled["id"], require_due=True):
+                    fired += 1
             except Exception as e:
                 logger.error(f"Failed to fire scheduled job {scheduled.get('name')}: {e}")
-                # Advance anyway so a poison schedule can't hot-loop the ticker.
-                try:
-                    with session_scope() as s:
-                        row = s.get(ScheduledJob, scheduled["id"])
-                        if row:
-                            row.next_run_at = row.compute_next_run()
-                except Exception:
-                    pass
+                # The transaction rolled back. Retry this occurrence on a later tick.
         return fired

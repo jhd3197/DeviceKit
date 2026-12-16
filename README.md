@@ -64,6 +64,12 @@ download — with optional AI root-cause analysis.
 
 ## 🚀 Quick Start
 
+**[Windows downloads](https://github.com/jhd3197/DeviceKit/releases?q=windows-v)** · Open the newest Windows prerelease and download the **DeviceKit-Windows** ZIP under **Assets**. The adjacent SHA-256 file lets you verify the download.
+
+Extract the entire ZIP and double-click **DeviceKit.exe**. The dashboard opens after a local worker check. First setup can take a few minutes and needs no phone. This preview is unsigned. For an existing installation, follow the [upgrade instructions](docs/windows-host.md#update-or-roll-back). The [Windows guide](docs/windows-host.md) also covers USB pairing and rollback.
+
+If a source-checkout host already has a public gateway kit, you can give the second PC a standalone Windows client using the same certificate. Run `python scripts/build_client_kit.py --release EXTRACTED_WINDOWS_RELEASE --public-kit DeviceKit-client.zip --output DeviceKit-client-Windows.zip`. The exporter works offline. The second PC creates its own pairing credential when it opens the kit.
+
 > ⏱️ Plug in a device and it shows up automatically.
 
 ### Option 1: Docker (Recommended)

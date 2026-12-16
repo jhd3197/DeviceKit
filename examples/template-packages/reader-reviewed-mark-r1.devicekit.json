@@ -1,0 +1,121 @@
+{
+  "format": "devicekit-template/3",
+  "slug": "reader-reviewed-mark",
+  "release": 1,
+  "recipe": {
+    "name": "Review and mark a Reader item on a charged phone",
+    "inputs": {
+      "5.item_id": {
+        "type": "select",
+        "required": true,
+        "options": [
+          "field-notes",
+          "reading-list"
+        ]
+      }
+    },
+    "steps": [],
+    "graph": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "s1",
+          "type": "manual-trigger",
+          "config": {},
+          "position": {
+            "x": 0,
+            "y": 80
+          }
+        },
+        {
+          "id": "s2",
+          "type": "dk.device_health_report",
+          "config": {},
+          "position": {
+            "x": 260,
+            "y": 80
+          }
+        },
+        {
+          "id": "s3",
+          "type": "dk.wait_for_approval",
+          "config": {
+            "expires_minutes": 15
+          },
+          "position": {
+            "x": 520,
+            "y": 80
+          }
+        },
+        {
+          "id": "s4",
+          "type": "if",
+          "config": {
+            "condition": "input.battery_percent >= 20"
+          },
+          "position": {
+            "x": 780,
+            "y": 80
+          }
+        },
+        {
+          "id": "s5",
+          "type": "dk.reader_mark_read",
+          "config": {
+            "item_id": {
+              "$input": "5.item_id"
+            }
+          },
+          "position": {
+            "x": 1040,
+            "y": 80
+          }
+        },
+        {
+          "id": "s6",
+          "type": "flow-output",
+          "config": {},
+          "position": {
+            "x": 1300,
+            "y": 80
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "e0",
+          "source": "s1",
+          "target": "s2"
+        },
+        {
+          "id": "e1",
+          "source": "s2",
+          "target": "s3"
+        },
+        {
+          "id": "e2",
+          "source": "s3",
+          "target": "s4"
+        },
+        {
+          "id": "e3",
+          "source": "s4",
+          "target": "s5",
+          "sourceHandle": "yes"
+        },
+        {
+          "id": "e4",
+          "source": "s5",
+          "target": "s6"
+        }
+      ],
+      "meta": {}
+    }
+  },
+  "checks": {},
+  "requires": {
+    "device_health_report": null,
+    "wait_for_approval": null,
+    "reader_mark_read": null
+  }
+}

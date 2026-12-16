@@ -4,13 +4,15 @@ adapter resolution, version policy) or the gated ``device_control`` seam.
 """
 import json
 import re
+import threading
+from datetime import datetime, timezone
 
 import requests
 
 import devicekit_sdk
 from devicekit_sdk import appdriver
 
-from . import adapters
+from . import adapters, edition
 
 SLUG = "devicekit-whatsapp"
 DEFAULT_PACKAGE = "com.whatsapp.w4b"
@@ -22,6 +24,8 @@ DEFAULT_CATCH_UP_MINUTES = 120
 MAX_TEXT = 4000                               # WhatsApp allows more; a daily post never needs it
 
 log = devicekit_sdk.logger(SLUG)
+_busy = set()
+_busy_lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------- config accessors
@@ -155,9 +159,11 @@ def fetch_feed(url=None, token=None):
 def pick_post(feed, key=None):
     """The post with this key: ``{key, available, reason, text, ...}``."""
     key = key or post_key()
-    for p in feed.get("posts") or []:
-        if isinstance(p, dict) and p.get("key") == key:
-            return p
+    matches = [p for p in feed.get("posts") or [] if isinstance(p, dict) and p.get("key") == key]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"The feed contains several editions for '{key}'.")
     raise LookupError(f"the feed has no post '{key}' (keys: "
                       f"{[p.get('key') for p in feed.get('posts') or [] if isinstance(p, dict)]})")
 
@@ -171,6 +177,22 @@ def clean_text(text):
     return text
 
 
+def read_edition(key=None, *, now=None, require_date=False):
+    from .daily import zone
+    local_now = (now or datetime.now(timezone.utc)).astimezone(zone())
+    feed = fetch_feed()
+    post = pick_post(feed, key)
+    return post, edition.assess(feed, post, local_now, require_date=require_date)
+
+
+def require_edition(report):
+    state = report["state"]
+    if state == "post_unavailable":
+        raise devicekit_sdk.SkipRun(state, report["message"])
+    if state not in ("current", "undated"):
+        raise devicekit_sdk.BlockRun(state, report["message"])
+
+
 # --------------------------------------------------------------------------- flows
 def _result(result, **extra):
     v = result.get("vars") or {}
@@ -182,33 +204,41 @@ def _result(result, **extra):
 def _run_flow(flow, device_id, variables):
     """Run a flow; after a refusal, go back to the home screen so a dialog the refusal left up
     (the "not on WhatsApp" box) cannot catch the next recipient's link."""
-    try:
-        return build_driver().run(flow, device_id, variables=variables)
-    except appdriver.AppDriverError:
+    # Daily ticks, one-off routes and template jobs share this driver. A
+    # competing flow must not even press Home on the active phone.
+    with _busy_lock:
+        if device_id in _busy:
+            raise appdriver.AppDriverError("WhatsApp is already using this phone.")
+        _busy.add(device_id)
+    def dismiss_dialog(ctx):
         try:
-            devicekit_sdk.device_control(SLUG, device_id).press("home")
-        except Exception:  # noqa: BLE001 - best effort; the next run sends WhatsApp home anyway
+            ctx.control.press("home")
+        except Exception:  # Best effort; the next link opens the app afresh.
             pass
-        raise
+    try:
+        return build_driver().run(flow, device_id, variables=variables, on_refusal=dismiss_dialog)
+    finally:
+        with _busy_lock:
+            _busy.remove(device_id)
 
 
-def send_direct(device_id, phone, text, dry=None):
+def send_direct(device_id, phone, text, dry=None, *, before_send=None):
     """Send ``text`` to ``phone`` from ``device_id`` (dry run per config unless ``dry`` is given).
     Raises an AppDriverError subclass on every refusal; ``adapters.SendUnverified`` after a tap."""
     dry = dry_run() if dry is None else bool(dry)
     digits = phone_digits(phone)
     result = _run_flow("send_direct", device_id, {
-        "phone": digits, "text": clean_text(text), "dry_run": dry})
+        "phone": digits, "text": clean_text(text), "dry_run": dry, "before_send": before_send})
     return _result(result, phone=digits)
 
 
-def post_channel(device_id, text, channel=None, dry=None):
+def post_channel(device_id, text, channel=None, dry=None, *, before_send=None):
     dry = dry_run() if dry is None else bool(dry)
     name = (channel or channel_name()).strip()
     if not name:
         raise ValueError("no channel_name configured")
     result = _run_flow("post_channel", device_id, {
-        "channel": name, "text": clean_text(text), "dry_run": dry})
+        "channel": name, "text": clean_text(text), "dry_run": dry, "before_send": before_send})
     return _result(result, channel=name)
 
 

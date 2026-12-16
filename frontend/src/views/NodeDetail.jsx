@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
+import { newUuid } from '../uuid'
 import {
   ChevronRight,
   RotateCw,
@@ -115,6 +116,11 @@ export default function NodeDetail() {
   const [recording, setRecording] = useState(false)
   const [recordingSessionId, setRecordingSessionId] = useState(null)
   const [recordedCount, setRecordedCount] = useState(0)
+  const [coordinateRecording, setCoordinateRecording] = useState(false)
+  const [recordingMessage, setRecordingMessage] = useState('')
+  const recordingBusy = useRef(false)
+  const [recordingPending, setRecordingPending] = useState(false)
+  const [unconfirmedTap, setUnconfirmedTap] = useState(null)
 
   // Prompture agent state
   const [agentUsage, setAgentUsage] = useState(null)
@@ -265,24 +271,25 @@ export default function NodeDetail() {
     if (!deviceId) return
     const handler = (e) => {
       const tag = document.activeElement?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (['INPUT','TEXTAREA','SELECT','BUTTON','A'].includes(tag) || document.activeElement?.isContentEditable ||
+          e.ctrlKey || e.metaKey || e.altKey || e.repeat) return
 
       switch (e.key) {
-        case 'h': e.preventDefault(); api.press(deviceId, 'home').catch(() => {}); break
-        case 'b': e.preventDefault(); api.press(deviceId, 'back').catch(() => {}); break
-        case 'r': e.preventDefault(); api.press(deviceId, 'recent').catch(() => {}); break
-        case 'm': e.preventDefault(); api.press(deviceId, 'menu').catch(() => {}); break
-        case 'Enter': e.preventDefault(); api.press(deviceId, 'enter').catch(() => {}); break
-        case 'ArrowUp': e.preventDefault(); api.swipe(deviceId, 'up').catch(() => {}); break
-        case 'ArrowDown': e.preventDefault(); api.swipe(deviceId, 'down').catch(() => {}); break
-        case 'ArrowLeft': e.preventDefault(); api.swipe(deviceId, 'left').catch(() => {}); break
-        case 'ArrowRight': e.preventDefault(); api.swipe(deviceId, 'right').catch(() => {}); break
+        case 'h': e.preventDefault(); handlePress('home'); break
+        case 'b': e.preventDefault(); handlePress('back'); break
+        case 'r': e.preventDefault(); handlePress('recent'); break
+        case 'm': e.preventDefault(); handlePress('menu'); break
+        case 'Enter': e.preventDefault(); handlePress('enter'); break
+        case 'ArrowUp': e.preventDefault(); handlePress('up', 'swipe'); break
+        case 'ArrowDown': e.preventDefault(); handlePress('down', 'swipe'); break
+        case 'ArrowLeft': e.preventDefault(); handlePress('left', 'swipe'); break
+        case 'ArrowRight': e.preventDefault(); handlePress('right', 'swipe'); break
         default: break
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [deviceId])
+  }, [deviceId, recording, recordingSessionId, unconfirmedTap])
 
   const runCommand = async () => {
     const cmd = shellInput.trim()
@@ -303,8 +310,8 @@ export default function NodeDetail() {
     if (!el || !device?.display) return null
     const rect = el.getBoundingClientRect()
     // For canvas, width/height are the canvas buffer dimensions; for img, naturalWidth/naturalHeight
-    const natW = el.width || el.naturalWidth
-    const natH = el.height || el.naturalHeight
+    const natW = el.naturalWidth ?? el.width
+    const natH = el.naturalHeight ?? el.height
     if (!natW || !natH) return null
 
     const containerW = rect.width
@@ -327,13 +334,13 @@ export default function NodeDetail() {
 
     const px = e.clientX - rect.left - offsetX
     const py = e.clientY - rect.top - offsetY
-    if (px < 0 || py < 0 || px > renderedW || py > renderedH) return null
+    if (px < 0 || py < 0 || px >= renderedW || py >= renderedH) return null
 
     const devW = device.display.width || natW
     const devH = device.display.height || natH
     return {
-      devX: Math.round((px / renderedW) * devW),
-      devY: Math.round((py / renderedH) * devH),
+      devX: Math.floor((px / renderedW) * devW),
+      devY: Math.floor((py / renderedH) * devH),
       px: e.clientX - rect.left,
       py: e.clientY - rect.top,
     }
@@ -363,13 +370,46 @@ export default function NodeDetail() {
     }
   }
 
+  const setRecordingBusy = (busy) => {
+    recordingBusy.current = busy
+    setRecordingPending(busy)
+  }
+
+  const dispatchRecordedTap = async (input) => {
+    try {
+      const result = await api.recordPhoneTap(recordingSessionId, input)
+      setUnconfirmedTap(null)
+      setRecordedCount(result.count)
+      setRecordingMessage(result.type === 'tap' ? 'Recorded screen coordinates.' : 'Recorded the Android control.')
+      setCoordinateRecording(false)
+    } catch (error) {
+      if (!error.status || error.status >= 500) {
+        setUnconfirmedTap(input)
+        setRecordingMessage('The host did not confirm the tap. Retry this request to recover its receipt.')
+      } else {
+        setUnconfirmedTap(null)
+        setRecordingMessage(error.message)
+      }
+    }
+  }
+
+  const retryRecordedTap = async () => {
+    if (recordingBusy.current || !unconfirmedTap) return
+    setRecordingBusy(true)
+    try {
+      await dispatchRecordedTap(unconfirmedTap)
+    } finally {
+      setRecordingBusy(false)
+    }
+  }
+
   const handleMouseUp = async (e) => {
     if (!dragRef.current.active) return
     dragRef.current.active = false
     const pt = mapToDevice(e)
     setSwipeTrail(null)
 
-    if (!pt) return
+    if (!pt || recordingBusy.current || unconfirmedTap) return
     const { startX, startY } = dragRef.current
     const el = e.currentTarget
     const rect = el.getBoundingClientRect()
@@ -378,11 +418,17 @@ export default function NodeDetail() {
       Math.pow(e.clientY - rect.top - dragRef.current.py, 2)
     )
 
+    if (recording) setRecordingBusy(true)
     try {
       if (pxDist < SWIPE_THRESHOLD) {
         // Short drag = tap
-        await api.tap(deviceId, startX, startY)
-        recordIfActive({ type: 'tap', x: startX, y: startY })
+        if (recording && recordingSessionId) {
+          await dispatchRecordedTap({
+            device_id:deviceId, x:startX, y:startY, mode:coordinateRecording ? 'coordinates' : 'resource', request_id:newUuid(),
+          })
+        } else {
+          await api.tap(deviceId, startX, startY)
+        }
       } else {
         // Long drag = swipe
         const elapsed = Date.now() - dragRef.current.startTime
@@ -397,10 +443,12 @@ export default function NodeDetail() {
         } else {
           direction = dy > 0 ? 'down' : 'up'
         }
-        recordIfActive({ type: 'swipe', direction, duration })
+        await recordIfActive({ type: 'swipe', direction, duration })
       }
-    } catch {
-      // silent
+    } catch (error) {
+      if (recording) setRecordingMessage(error.message || 'The gesture could not be recorded.')
+    } finally {
+      if (recording) setRecordingBusy(false)
     }
   }
 
@@ -411,12 +459,21 @@ export default function NodeDetail() {
     }
   }
 
-  const handlePress = async (action) => {
+  const handlePress = async (action, type = 'press') => {
+    if (recordingBusy.current || unconfirmedTap) return
+    if (recording) setRecordingBusy(true)
     try {
-      await api.press(deviceId, action)
-      recordIfActive({ type: 'press', key: action })
-    } catch {
-      // silent
+      if (type === 'swipe') {
+        await api.swipe(deviceId, action)
+        await recordIfActive({type, direction:action})
+      } else {
+        await api.press(deviceId, action)
+        await recordIfActive({type, key:action})
+      }
+    } catch (error) {
+      if (recording) setRecordingMessage(error.message || 'The key press could not be recorded.')
+    } finally {
+      if (recording) setRecordingBusy(false)
     }
   }
 
@@ -503,46 +560,40 @@ export default function NodeDetail() {
 
   const recordIfActive = async (actionData) => {
     if (!recording || !recordingSessionId) return
-    try {
-      const res = await api.recordAction(recordingSessionId, actionData)
-      setRecordedCount(res.count || 0)
-    } catch {
-      // silent
-    }
+    const res = await api.recordAction(recordingSessionId, actionData)
+    setRecordedCount(res.count || 0)
   }
 
   const handleRecordToggle = async () => {
+    if (recordingBusy.current || unconfirmedTap) return
+    setRecordingBusy(true)
     if (recording && recordingSessionId) {
       // Stop recording
       try {
-        const res = await api.stopRecording(recordingSessionId)
-        const steps = res.steps || []
+        const res = await api.stopRecording(recordingSessionId, `Recorded ${new Date().toLocaleString()}`)
         setRecording(false)
         setRecordingSessionId(null)
         setRecordedCount(0)
-        if (steps.length > 0) {
-          const automation = await api.createAutomation({
-            name: `Recorded ${new Date().toLocaleString()}`,
-            description: `Recorded from device ${deviceId}`,
-            steps,
-            tags: ['recorded'],
-          })
-          navigate(`/automations/${automation.id}/edit`)
-        }
-      } catch {
-        setRecording(false)
-        setRecordingSessionId(null)
-        setRecordedCount(0)
+        if (res.automation_id) navigate(`/automations/${res.automation_id}/edit`)
+        else setRecordingMessage('Recording ended without any steps.')
+      } catch (error) {
+        setRecordingMessage(error.message || 'Could not save the recording. Try finishing again.')
+      } finally {
+        setRecordingBusy(false)
       }
     } else {
       // Start recording
       try {
-        const session = await api.startRecording(deviceId)
+        const session = await api.startRecording(deviceId, true)
+        setCoordinateRecording(false)
+        setRecordingMessage('')
         setRecordingSessionId(session.id)
         setRecordedCount(0)
         setRecording(true)
-      } catch {
-        // silent
+      } catch (error) {
+        setRecordingMessage(error.message || 'The recording could not start.')
+      } finally {
+        setRecordingBusy(false)
       }
     }
   }
@@ -656,6 +707,7 @@ export default function NodeDetail() {
         <div className="flex gap-2">
           <button
             onClick={handleRecordToggle}
+            disabled={recordingPending || Boolean(unconfirmedTap)}
             className={`flex items-center gap-2 border px-3 py-1.5 rounded text-xs font-bold transition-all ${
               recording
                 ? 'bg-red-950 border-red-900/50 text-red-400 hover:bg-red-900'
@@ -665,6 +717,10 @@ export default function NodeDetail() {
             <Disc className={`w-3 h-3 ${recording ? 'animate-pulse text-red-500' : ''}`} />
             {recording ? `Recording (${recordedCount})` : 'Record'}
           </button>
+          {recording && <label className="flex items-center gap-2 text-xs">
+            <input type="checkbox" checked={coordinateRecording} onChange={e=>setCoordinateRecording(e.target.checked)}/>
+            Record next tap as coordinates
+          </label>}
           <button
             onClick={() => api.reboot(deviceId)}
             className="flex items-center gap-2 border border-main px-3 py-1.5 rounded text-xs text-zinc-400 hover:bg-hover transition-all"
@@ -676,6 +732,10 @@ export default function NodeDetail() {
           </button>
         </div>
       </header>
+      {recordingMessage && <div role="status" className="border-b border-main px-4 py-2 text-xs">
+        {recordingMessage}
+        {unconfirmedTap && <button onClick={retryRecordedTap} disabled={recordingPending} className="ml-3 underline">Retry recorded tap</button>}
+      </div>}
 
       {/* Body */}
       <div className="flex-1 overflow-hidden flex">
@@ -740,8 +800,8 @@ export default function NodeDetail() {
 
                 {/* Right side buttons (swipe + screenshot) */}
                 <div className="flex flex-col gap-3 ml-1.5">
-                  <SideButton icon={ArrowUp} label="↑" shortcut="" onClick={() => api.swipe(deviceId, 'up').catch(() => {})} />
-                  <SideButton icon={ArrowDown} label="↓" shortcut="" onClick={() => api.swipe(deviceId, 'down').catch(() => {})} />
+                  <SideButton icon={ArrowUp} label="↑" shortcut="" onClick={() => handlePress('up','swipe')} />
+                  <SideButton icon={ArrowDown} label="↓" shortcut="" onClick={() => handlePress('down','swipe')} />
                   <div className="h-4" />
                   <SideButton icon={Camera} label="Save" shortcut="" onClick={handleScreenshotDownload} />
                 </div>

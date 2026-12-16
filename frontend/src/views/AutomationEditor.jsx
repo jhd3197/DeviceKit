@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import {newUuid} from '../uuid'
 import { useParams, useNavigate } from 'react-router-dom'
 import {
   Plus,
@@ -23,6 +24,8 @@ import {
   Crosshair,
 } from 'lucide-react'
 import { api } from '../api'
+import PhoneTasks from '../components/PhoneTasks'
+import WorkflowSimulation from '../components/WorkflowSimulation'
 
 const CATEGORY_ORDER = ['Interaction', 'Apps', 'Timing', 'Debug', 'Visual']
 
@@ -40,6 +43,9 @@ export default function AutomationEditor() {
   const [expandedStep, setExpandedStep] = useState(null)
   const [saving, setSaving] = useState(false)
   const [loading, setLoading] = useState(!isNew)
+  const [loadError, setLoadError] = useState('')
+  const [ordered, setOrdered] = useState(null)
+  const [testGraph, setTestGraph] = useState(null)
 
   // AI generation state
   const [aiOpen, setAiOpen] = useState(false)
@@ -71,18 +77,29 @@ export default function AutomationEditor() {
   }, [])
 
   useEffect(() => {
+    let active = true
+    setLoading(!isNew)
+    setOrdered(null)
+    setLoadError('')
+    setName('')
+    setDescription('')
+    setTags('')
+    setSteps([])
     if (!isNew) {
       api
-        .getAutomation(id)
+        .getAutomationOrder(id)
         .then((a) => {
+          if (!active) return
+          setOrdered(a)
           setName(a.name || '')
           setDescription(a.description || '')
           setTags((a.tags || []).join(', '))
           setSteps(a.steps || [])
         })
-        .catch((e) => console.error('Failed to load automation:', e))
-        .finally(() => setLoading(false))
+        .catch((e) => { if (active) setLoadError(e.message) })
+        .finally(() => { if (active) setLoading(false) })
     }
+    return () => { active = false }
   }, [id, isNew])
 
   // Fetch devices when AI panel opens
@@ -123,7 +140,7 @@ export default function AutomationEditor() {
       else defaults[key] = ''
     })
     const step = {
-      id: crypto.randomUUID(),
+      id: newUuid(),
       order: steps.length,
       type,
       config: defaults,
@@ -165,27 +182,36 @@ export default function AutomationEditor() {
     })
   }
 
-  const handleSave = async () => {
+  const [templateId, setTemplateId] = useState('')
+  const [testing, setTesting] = useState(false)
+  const openTest = async () => {
+    try {
+      const graph = ordered?.graph && (ordered.editable
+        ? (await api.previewAutomationOrder(id, steps, ordered.fingerprint)).graph : ordered.graph)
+      setTestGraph(graph)
+      setTesting(true)
+    } catch (e) { window.alert(e.message) }
+  }
+  const handleSave = async (asTemplate = false) => {
     if (!name.trim()) return
     setSaving(true)
     const payload = {
       name: name.trim(),
       description: description.trim(),
       steps,
+      fingerprint: ordered?.fingerprint,
       tags: tags
         .split(',')
         .map((t) => t.trim())
         .filter(Boolean),
     }
     try {
-      if (isNew) {
-        await api.createAutomation(payload)
-      } else {
-        await api.updateAutomation(id, payload)
-      }
-      navigate('/automations')
+      const saved = isNew ? await api.createAutomation(payload) : await api.updateAutomation(id, payload)
+      if (ordered) setOrdered({ ...ordered, fingerprint: saved.fingerprint, graph: saved.graph })
+      if (asTemplate === true) setTemplateId(saved.id)
+      else navigate('/automations')
     } catch (e) {
-      console.error('Failed to save:', e)
+      window.alert(e.message)
     } finally {
       setSaving(false)
     }
@@ -238,7 +264,7 @@ export default function AutomationEditor() {
   const acceptAllGenerated = () => {
     if (!aiPreview?.steps) return
     const newSteps = aiPreview.steps.map((s, i) => ({
-      id: crypto.randomUUID(),
+      id: newUuid(),
       order: steps.length + i,
       type: s.type,
       config: s.config || {},
@@ -252,7 +278,7 @@ export default function AutomationEditor() {
   const replaceAllGenerated = () => {
     if (!aiPreview?.steps) return
     const newSteps = aiPreview.steps.map((s, i) => ({
-      id: crypto.randomUUID(),
+      id: newUuid(),
       order: i,
       type: s.type,
       config: s.config || {},
@@ -266,7 +292,7 @@ export default function AutomationEditor() {
   const acceptSingleGenerated = (index) => {
     const s = aiPreview.steps[index]
     const step = {
-      id: crypto.randomUUID(),
+      id: newUuid(),
       order: steps.length,
       type: s.type,
       config: s.config || {},
@@ -386,10 +412,30 @@ export default function AutomationEditor() {
     )
   }
 
+  if (loadError) return <p role="alert" className="p-6 text-red-400">Could not load this workflow. {loadError}</p>
+
+  if (ordered && !ordered.editable) {
+    return <section className="p-6 space-y-4 overflow-auto">
+      <button className="text-xs hover:underline" onClick={() => navigate('/automations')}>Back to automations</button>
+      <h2 className="text-lg font-semibold">{name}</h2>
+      <p className="text-sm text-zinc-400">{ordered.reason}</p>
+      <div className="flex gap-3">
+        <button className="rounded border border-main px-3 py-1.5 text-sm" onClick={() => navigate(`/automations/${id}/graph`)}>Open graph editor</button>
+        <button className="rounded border border-main px-3 py-1.5 text-sm" onClick={openTest}>Test with sample data</button>
+      </div>
+      <ol className="divide-y divide-main">{steps.map(step => <li key={step.id} className="py-2 text-sm">
+        <strong>{step.label || step.type}</strong> <span className="text-zinc-400">{step.type}</span>
+        {step.after?.length > 0 && <p className="text-xs text-zinc-400">After {step.after.map(edge =>
+          `${steps.find(s => s.id === edge.node)?.label || edge.node} (${edge.port})`).join(', ')}</p>}
+      </li>)}</ol>
+      {testing && <WorkflowSimulation id={id} graph={testGraph} onClose={() => setTesting(false)}/>}
+    </section>
+  }
+
   return (
     <>
       {/* Header */}
-      <header className="h-14 border-b border-main flex items-center justify-between px-8 bg-body shrink-0">
+      <header className="min-h-14 py-2 border-b border-main flex flex-wrap items-center justify-between px-4 bg-body shrink-0">
         <div className="flex items-center gap-3">
           <button
             onClick={() => navigate('/automations')}
@@ -401,7 +447,7 @@ export default function AutomationEditor() {
             {isNew ? 'New Automation' : 'Edit Automation'}
           </h2>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {!isNew && (
             <>
               <button
@@ -418,6 +464,13 @@ export default function AutomationEditor() {
               </button>
             </>
           )}
+          {templateId && <PhoneTasks copyId={templateId} initialTab="save"
+            onClose={()=>navigate('/automations')}/>}
+          {testing && <WorkflowSimulation id={id} graph={testGraph} steps={steps} onClose={() => setTesting(false)}/>}
+          <button onClick={openTest} disabled={!steps.length}
+            className="rounded border border-main px-3 py-1.5 text-xs hover:bg-hover">Test with sample data</button>
+          <button onClick={()=>handleSave(true)} disabled={!name.trim() || saving}
+            className="rounded border border-main px-3 py-1.5 text-xs hover:bg-hover">Save as template</button>
           <button
             onClick={handleSave}
             disabled={!name.trim() || saving}
@@ -755,7 +808,7 @@ export default function AutomationEditor() {
                                 >
                                   {(schema.options || []).map((opt) => (
                                     <option key={opt} value={opt}>
-                                      {opt}
+                                      {schema.optionNames?.[opt] || opt}
                                     </option>
                                   ))}
                                 </select>
@@ -960,7 +1013,7 @@ export default function AutomationEditor() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            {CATEGORY_ORDER.filter((c) => grouped[c]).map((category) => (
+            {[...CATEGORY_ORDER, ...Object.keys(grouped).filter(c => !CATEGORY_ORDER.includes(c)).sort()].filter(c => grouped[c]).map((category) => (
               <div key={category} className="mb-4">
                 <p className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-2">
                   {category}

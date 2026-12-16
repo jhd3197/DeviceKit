@@ -49,6 +49,10 @@ def deliver(job):
             error="Notification vanished")
         return {"skipped": "notification missing"}
 
+    if notif["recipient"].startswith("workspace:") or (notif["subject_type"] == "automation_run" and notif["recipient"] != "default"):
+        NotificationService.mark_delivery(delivery_id, status=NotificationDelivery.STATUS_SKIPPED,
+                                          error="No workspace delivery destination is bound.")
+        return {"skipped": "workspace notification"}
     cfg = NotificationChannelService.get(channel)
     if not cfg["enabled"]:
         NotificationService.mark_delivery(

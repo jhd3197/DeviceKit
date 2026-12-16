@@ -42,6 +42,13 @@ jobs:
       - name: Check builtin frontend sync
         run: node scripts/sync-builtin-frontends.mjs --check
 
+      - name: Test the workspace event stream
+        run: node --test frontend/scripts/events.test.mjs
+
+      - name: Check settings in Chrome
+        working-directory: frontend
+        run: node scripts/settings-browser.mjs
+
       - name: Build frontend
         working-directory: frontend
         run: npm run build

@@ -17,6 +17,7 @@ import logging
 
 from devicekit.db import session_scope
 from devicekit.models import Setting
+from config import AGENT_COMMAND_TIMEOUT
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 SETTINGS_DEFAULTS = {
     # General
     "general.instance_name": "DeviceKit",
-    "general.default_device_timeout": 30,      # seconds, per-command dispatch
+    "general.default_device_timeout": AGENT_COMMAND_TIMEOUT,
     # AI (Prompture)
     "ai.default_model": None,                  # None => fall back to PROMPTURE_DEFAULT_MODEL
     "ai.model_overrides": {},                  # {generation, self_heal, analysis} -> model id
@@ -69,6 +70,15 @@ _AI_BACKEND_KEYS = {"ai.backend", "ai.hub.url", "ai.hub.key"}
 # settings row / every GET /settings response. ~512 KB of base64 ≈ a 380 KB image — plenty
 # for a mark; the frontend also downscales before sending.
 _LOGO_MAX_CHARS = 512 * 1024
+
+_NUMBER_LIMITS = {
+    "general.default_device_timeout": (1, 300),
+    "streaming.default_fps": (1, 30),
+    "streaming.default_quality": (10, 100),
+    "streaming.recording_retention_days": (1, 365),
+    "bundles.retention_days": (1, 365),
+    "bundles.share_token_lifetime_minutes": (5, 20160),
+}
 
 
 class SettingsMixin:
@@ -144,6 +154,10 @@ class SettingsMixin:
         only the fields it changed. Returns the fresh redacted settings object."""
         if not isinstance(data, dict):
             raise ValueError("settings payload must be an object")
+        # Validate the whole numeric patch before committing any individual key.
+        for key, (low, high) in _NUMBER_LIMITS.items():
+            if key in data and (type(data[key]) is not int or not low <= data[key] <= high):
+                raise ValueError(f"{key} must be a whole number between {low} and {high}.")
         for key, value in data.items():
             if key not in SETTINGS_DEFAULTS or key in _SERVER_MANAGED_KEYS:
                 continue
@@ -223,6 +237,13 @@ class SettingsMixin:
     # -----------------------------------------------------------
     # Typed accessors used by other mixins
     # -----------------------------------------------------------
+
+    def default_device_timeout(self):
+        value = self.get_setting("general.default_device_timeout")
+        # Earlier dashboards allowed up to 600 and saved empty strings.
+        if type(value) in (float, int) and 0 < value <= 300:
+            return value
+        return AGENT_COMMAND_TIMEOUT
 
     def ai_default_model(self):
         """Effective default model: saved setting, else ``PROMPTURE_DEFAULT_MODEL``."""

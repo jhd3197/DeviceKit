@@ -1,6 +1,8 @@
 import subprocess
+import hashlib
 import logging
 import os
+import re
 import shutil
 
 logger = logging.getLogger(__name__)
@@ -25,21 +27,62 @@ def _find_adb():
     if found:
         return found
     for search_dir in _ADB_SEARCH_PATHS:
-        if not search_dir:
+        if not os.path.isabs(search_dir):
             continue
         for name in ("adb.exe", "adb"):
             candidate = os.path.join(search_dir, name)
             if os.path.isfile(candidate):
                 logger.info(f"Found ADB at: {candidate}")
                 return candidate
-    return "adb"  # fallback, hope it's on PATH
+    # The Windows distribution includes ADB and its two DLLs in the adbutils wheel.
+    from importlib.resources import files
+    try:
+        bundled = files("adbutils.binaries").joinpath("adb.exe" if os.name == "nt" else "adb")
+        if bundled.is_file():
+            return os.fspath(bundled)
+    except (ModuleNotFoundError, TypeError):
+        pass
+    return "adb"
 
 
 ADB_PATH = _find_adb()
 logger.info(f"Using ADB: {ADB_PATH}")
+# The background host has no console. Without this flag Windows can open one
+# for every inventory poll, even when stdout and stderr go to pipes.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class AdbMixin:
+    def reader_installed(self, device):
+        return self.run_adb_command(["shell", "pm", "path", "org.devicekit.reader"],
+                                    device=device).startswith("package:")
+
+    def screen_connection(self, device_id):
+        """Return physical identity and ADB connection generation for this transport."""
+        listing = self.run_adb_command(["devices", "-l"])
+        for line in listing.splitlines():
+            parts = line.split()
+            if len(parts) < 2 or parts[:2] != [device_id, "device"]:
+                continue
+            transport = next((p.partition(":")[2] for p in parts if p.startswith("transport_id:")), "")
+            if not transport.isdecimal():
+                return None
+            # Address the exact transport from this inventory. It may reconnect during discovery.
+            serial = self.run_adb_command(["-t", transport, "shell", "getprop", "ro.serialno"])
+            if device_id.startswith("emulator-") or serial.upper().startswith("EMULATOR"):
+                if self.run_adb_command(["-t", transport, "shell", "getprop", "ro.kernel.qemu"]) == "1":
+                    # Current emulator builds report the same ro.serialno on independent AVDs.
+                    # The shell's user-zero Android ID survives a port change or profile switch.
+                    key = self.run_adb_command(["-t", transport, "shell", "settings", "--user", "0",
+                                                "get", "secure", "android_id"])
+                    if not re.fullmatch(r"[a-fA-F0-9]{16}", key):
+                        return None
+                    return ("avd-" + hashlib.sha256(key.lower().encode("ascii")).hexdigest(), transport)
+            if serial and serial.lower() not in ("unknown", "null") and len(serial.split()) == 1:
+                return (serial, transport)
+            return None
+        return None
+
     def run_adb_command(self, args, device=None):
         """Run an ADB command and return stdout."""
         cmd = [ADB_PATH]
@@ -55,15 +98,15 @@ class AdbMixin:
 
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=30
+                cmd, capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW
             )
-            logger.info(f"ADB: {' '.join(cmd)}")
+            logger.debug("ADB command finished with status %s", result.returncode)
             return result.stdout.strip()
         except subprocess.TimeoutExpired:
-            logger.error(f"ADB command timed out: {' '.join(cmd)}")
+            logger.error("ADB command timed out")
             return ""
         except subprocess.CalledProcessError as e:
-            logger.error(f"ADB command failed: {' '.join(cmd)} - {e}")
+            logger.error("ADB command failed with status %s", e.returncode)
             return ""
 
     def get_connected_devices(self):
@@ -73,7 +116,7 @@ class AdbMixin:
             # boot forever (this runs on the api_app startup path). On timeout we return no
             # devices and let on-demand calls retry rather than hanging the process.
             result = subprocess.run(
-                [ADB_PATH, "devices"], capture_output=True, text=True, timeout=30
+                [ADB_PATH, "devices"], capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW
             )
             output = result.stdout
             lines = output.strip().split('\n')[1:]
@@ -111,9 +154,7 @@ class AdbMixin:
     def swipe_up(self, device=None, duration=500):
         """Perform a swipe up gesture."""
         try:
-            output = subprocess.check_output(
-                [ADB_PATH] + (["-s", device] if device else []) + ["shell", "wm", "size"]
-            ).decode('utf-8')
+            output = self.run_adb_command(["shell", "wm", "size"], device=device)
             width, height = map(int, output.strip().split(': ')[1].split('x'))
             start_x = width // 2
             start_y = height * 3 // 4
@@ -156,7 +197,7 @@ class AdbMixin:
         cmd.extend(["install", "-r", apk_path])
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=120
+                cmd, capture_output=True, text=True, timeout=120, creationflags=_NO_WINDOW
             )
             output = result.stdout.strip()
             success = "Success" in output

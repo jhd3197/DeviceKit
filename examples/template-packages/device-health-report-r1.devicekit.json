@@ -1,0 +1,21 @@
+{
+  "format": "devicekit-template/1",
+  "slug": "device-health-report",
+  "release": 1,
+  "recipe": {
+    "name": "Phone health report",
+    "inputs": {},
+    "steps": [
+      {
+        "id": "s1",
+        "type": "device_health_report",
+        "config": {}
+      }
+    ],
+    "graph": null
+  },
+  "checks": {},
+  "requires": {
+    "device_health_report": null
+  }
+}

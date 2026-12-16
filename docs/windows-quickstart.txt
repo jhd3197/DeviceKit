@@ -1,0 +1,23 @@
+DeviceKit for Windows
+
+1. Extract the entire ZIP to a folder on this PC.
+2. Double-click DeviceKit.exe. First setup may take a few minutes.
+   If your download has no EXE, open DeviceKit.cmd with Python 3.11 installed.
+3. The local dashboard opens the completed worker-check receipt. No phone or
+   account credentials are needed for this first workflow.
+
+To run an Android template, authorize your phone for USB debugging, then open
+Automations > Phone tasks > Connection setup. The Windows release includes ADB.
+DeviceKit Agent and sample Reader APKs are optional. Install a compatible agent
+separately for workflows that require one.
+Private template packages are under Phone tasks > Transfer templates.
+
+From PowerShell in the distribution folder:
+  .\DeviceKit.cmd doctor       Show the worker receipt and connected phones
+  .\DeviceKit.cmd doctor --device SERIAL   Check one phone's profile and apps
+  .\DeviceKit.cmd open         Open the local dashboard
+  .\DeviceKit.cmd stop         Stop the installed host
+
+Setup, pairing, backups and updates: docs\windows-host.md
+Reader workflows and repairs: docs\phone-tasks.md
+Private HTTPS client and Tunotica dry runs: docs\remote-templates.md

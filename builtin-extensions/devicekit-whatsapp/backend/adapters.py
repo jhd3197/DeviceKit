@@ -16,10 +16,12 @@ the real feed. A WhatsApp update that moves these screens gets a new adapter; un
 version ceiling keeps the driver from tapping a build nobody checked.
 """
 import re
+import xml.etree.ElementTree as ET
 import time
 from urllib.parse import quote
 
 from devicekit_sdk.appdriver import AppDriverError, VersionAdapter
+from devicekit_sdk import verified_effect
 
 # Text that means the screen is not a chat we can send from, matched case-insensitively against
 # what is on screen. English and Spanish, the two languages the phone is likely to run.
@@ -145,27 +147,57 @@ def send_or_dry_run(ctx):
     ui = UI(ctx)
     if ctx.vars.get("dry_run"):
         try:
-            ui.el("entry").clear_text()
-        except Exception:
-            pass
+            if "channel" in ctx.vars:
+                verify_channel(ctx, ui)
+            entry = ui.el("entry")
+            if entry.get_text() != ctx.vars["text"]:
+                raise AppDriverError("rehearsal text changed before clearing. Check the draft on the phone.")
+            entry.clear_text()
+            for _ in range(4):
+                if "channel" in ctx.vars:
+                    verify_channel(ctx, ui)
+                if entry.exists(timeout=0) and composer_empty(ctx, ui, entry.get_text()):
+                    break
+                ctx.sleep(0.25)
+            else:
+                raise AppDriverError("could not verify an empty composer. Check the draft on the phone.")
+        except AppDriverError:
+            raise
+        except Exception as exc:
+            raise AppDriverError("could not verify an empty composer. Check the draft on the phone.") from exc
         return "dry run: message typed, then cleared (not sent)"
     if not ui.exists("send", timeout=3.0):
         raise AppDriverError("no Send button next to the composer; nothing sent")
-    ctx.vars["tapped"] = True
-    ui.el("send").click()
-    return "tapped Send"
+    activity = ui.current().get("activity")
+    if not activity or ui.current().get("package") != ctx.package:
+        raise AppDriverError("could not confirm the foreground composer before Send")
+    if "channel" in ctx.vars:
+        verify_channel(ctx, ui)
+    label = "channel composer" if "channel" in ctx.vars else "direct chat composer"
+    if ctx.vars.get("before_send"):
+        ctx.vars["before_send"](ctx.version)
+    with verified_effect(ctx.device_id, "whatsapp_submit", label, ctx.version):
+        ctx.vars["tapped"] = True
+        try:
+            ui.el("send").click()
+            confirm_sent(ctx, activity)
+        except Exception as exc:
+            raise SendUnverified("Send was attempted. Check the conversation before retrying.") from exc
+    return "tapped Send and observed the empty composer"
 
 
-def confirm_sent(ctx):
-    """After the tap the composer empties. If it still holds our text, the send is unconfirmed."""
-    if ctx.vars.get("dry_run"):
-        return "dry run: nothing to confirm"
+def confirm_sent(ctx, activity):
+    """Only an explicit empty value from the same visible composer confirms submission."""
     ui = UI(ctx)
-    want = norm(ctx.vars["text"])[:24]
     deadline = time.time() + CONFIRM_TIMEOUT
     while time.time() < deadline:
-        if want not in norm(ui.text("entry")):
-            return "composer emptied: message sent"
+        current = ui.current()
+        if current.get("package") == ctx.package and current.get("activity") == activity:
+            if "channel" in ctx.vars:
+                verify_channel(ctx, ui)
+            entry = ui.el("entry")
+            if entry.exists(timeout=0) and composer_empty(ctx, ui, entry.get_text()):
+                return
         ctx.sleep(0.5)
     raise SendUnverified("tapped Send but the text is still in the composer; check the chat by hand")
 
@@ -238,6 +270,7 @@ def open_chat_link(ctx):
 
 # --------------------------------------------------------------------------- post_channel
 UPDATES_TAB = ("Updates", "Novedades")          # each tab carries its name as content-desc
+CHATS_TAB = ("Chats",)                          # the same word in Spanish
 HOME_TIMEOUT = 10.0
 
 
@@ -274,47 +307,128 @@ def open_home(ctx, ui):
     return False
 
 
+def open_tab(ui, labels):
+    """Tap the home tab that carries one of these names; False when none is there."""
+    for label, wait in zip(labels, (3.0, 0.5)):
+        tab = ui.d(description=label)
+        if tab.exists(timeout=wait):
+            tab.click()
+            return True
+    return False
+
+
+def find_channel(ui, name):
+    """The channel's row by its exact name, in Updates or else in Chats: WhatsApp announced that
+    Channels move there around 2026-12-20. Only a list row counts, because Updates also shows the
+    name on the channel's status. A chat can carry the name too: two rows are refused here, and a
+    lone chat by verify_channel once it is open, before anything is typed."""
+    seen = False
+    for labels in (UPDATES_TAB, CHATS_TAB):
+        if not open_tab(ui, labels):
+            continue
+        seen = True
+        row = ui.d(resourceId=ui.rid("conversations_row_contact_name"), text=name)
+        if row.exists(timeout=5.0):
+            if row.count != 1:
+                raise AppDriverError("Several channel rows match. Check the channel on the phone.")
+            return row
+    if not seen:
+        raise AppDriverError("could not find the Updates or Chats tab")
+    raise AppDriverError(f"channel '{name}' is not in the Updates or Chats tab")
+
+
 def open_channel(ctx):
-    """Open WhatsApp's home screen, the Updates tab, then the channel by its exact name."""
+    """Open WhatsApp's home screen, then the channel by its exact name, in Updates or Chats."""
     ui = UI(ctx)
     if not open_home(ctx, ui):
         cur = ui.current()
         raise AppDriverError(f"WhatsApp's home screen did not open "
                              f"(on {cur.get('package')}/{cur.get('activity')})")
-    for label, wait in zip(UPDATES_TAB, (3.0, 0.5)):
-        tab = ui.d(description=label)
-        if tab.exists(timeout=wait):
-            tab.click()
-            break
-    else:
-        raise AppDriverError("could not find the Updates tab")
     name = ctx.vars["channel"]
-    row = ui.d(resourceId=ui.rid("conversations_row_contact_name"), text=name)
-    if not row.exists(timeout=5.0):
-        row = ui.d(text=name)
-        if not row.exists(timeout=1.0):
-            raise AppDriverError(f"channel '{name}' is not in the Updates tab")
-    row.click()
+    find_channel(ui, name).click()
     ctx.sleep(1)
     return f"opened channel '{name}'"
 
 
+def verify_channel(ctx, ui):
+    """A visible, unambiguous channel header must agree with the reviewed destination."""
+    try:
+        current = ui.current()
+        if current.get("package") != ctx.package or not current.get("activity"):
+            raise ValueError()
+        xml = ui.d.dump_hierarchy()
+        if len(xml) > 2_000_000 or "<!" in xml:
+            raise ValueError()
+        root = ET.fromstring(xml)
+        visible = [node for node in root.iter("node") if node.get("visible-to-user") == "true"
+                   and node.get("package") == ctx.package]
+        titles = [node.get("text") for node in visible if node.get("resource-id") == ui.rid("conversation_contact_name")]
+        ids = [node.get("resource-id") for node in visible]
+        markers = {ui.rid(name) for name in ("newsletter_icon", "newsletter_message_view_count",
+                                            "newsletter_quick_forwarding_pill_container_key")}
+        if (titles != [ctx.vars["channel"]] or ids.count(ui.rid("entry")) != 1 or
+                not markers.intersection(ids) or ui.current() != current):
+            raise ValueError()
+    except Exception:
+        raise AppDriverError("Could not confirm the selected channel. Check the channel on the phone.") from None
+
+
+def composer_empty(ctx, ui, text):
+    """WhatsApp can expose its empty Channel hint as the entry's accessible text."""
+    if text == "":
+        return True
+    channel = ctx.vars.get("channel")
+    if not channel or text != "Write an update":
+        return False
+    # A typed draft can literally say "Write an update". Only accept the idle
+    # Channel layout, with the mic visible and the send button absent.
+    root = ET.fromstring(ui.d.dump_hierarchy())
+    visible = {node.get("resource-id"): node for node in root.iter("node")
+               if node.get("visible-to-user") == "true"}
+    def value(name, attr):
+        node = visible.get(ui.rid(name))
+        return node.get(attr) if node is not None else None
+    return (value("entry", "text") == text and
+            value("conversation_contact_name", "text") == channel and
+            any(ui.rid(mark) in visible for mark in
+                ("newsletter_icon", "newsletter_message_view_count",
+                 "newsletter_quick_forwarding_pill_container_key")) and
+            value("voice_note_btn", "enabled") == "true" and
+            ui.rid("send") not in visible)
+
+
 def type_text(ctx):
-    UI(ctx).el("entry").set_text(ctx.vars["text"])
-    return "typed the message"
+    # UI.text() returns "" on read errors, so it cannot authorize replacing a draft.
+    ui = UI(ctx)
+    verify_channel(ctx, ui)
+    entry = ui.el("entry")
+    try:
+        empty = composer_empty(ctx, ui, entry.get_text())
+    except Exception as exc:
+        raise AppDriverError("cannot read the channel composer. Nothing typed.") from exc
+    if not empty:
+        raise AppDriverError("channel composer is not empty. Save the draft before trying again.")
+    if ctx.vars.get("dry_run"):
+        with verified_effect(ctx.device_id, "whatsapp_rehearse_draft", "channel composer",
+                             ctx.version, temporary_draft=True):
+            entry.set_text(ctx.vars["text"])
+            check_prefilled(ctx)
+            return send_or_dry_run(ctx)
+    entry.set_text(ctx.vars["text"])
+    check_prefilled(ctx)
+    return send_or_dry_run(ctx)
 
 
 ADAPTERS = {
     "send_direct": [
         VersionAdapter(">=2.25.0 <2.27.0", [
             prepare_device, open_chat_link, guard_screen, check_prefilled,
-            send_or_dry_run, confirm_sent, leave,
+            send_or_dry_run, leave,
         ], name="2.25-2.26"),
     ],
     "post_channel": [
         VersionAdapter(">=2.25.0 <2.27.0", [
-            prepare_device, open_channel, guard_screen, type_text, check_prefilled,
-            send_or_dry_run, confirm_sent, leave,
+            prepare_device, open_channel, guard_screen, type_text, leave,
         ], name="2.25-2.26"),
     ],
 }

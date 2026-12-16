@@ -1,0 +1,15 @@
+{
+  "name": "Tunotica channel dry run",
+  "description": "Requires devicekit-whatsapp, a configured Tunotica feed, and a channel the selected phone can administer. When piezas is available, this run types it into the channel and clears it without sending. Save any existing draft first. Use an idle phone outside the daily send window.",
+  "tags": ["tunotica", "whatsapp", "dry-run"],
+  "steps": [
+    {
+      "type": "whatsapp_post_channel",
+      "label": "Rehearse today's piezas in the configured channel",
+      "config": {
+        "post_key": "piezas",
+        "dry_run": "yes"
+      }
+    }
+  ]
+}

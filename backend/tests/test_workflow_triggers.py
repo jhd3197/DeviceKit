@@ -59,18 +59,29 @@ def _drain(consumer=None):
 # Webhook
 # ---------------------------------------------------------------------------
 
-def test_saving_webhook_trigger_graph_mints_token(fresh_db):
+def _publish(a):
+    from devicekit.services.activation import publish, review
+    publish(a["id"], None, review(a["id"], None)["fingerprint"])
+
+
+def test_activating_webhook_trigger_graph_mints_token(fresh_db):
     app = _App()
     app.init_jobs()
     a = app.create_automation("Hooked")
     app.save_automation_graph(a["id"], _graph(
         {"id": "wh", "type": "webhook-trigger", "config": {}}))
+    assert not app.get_webhook_token(a["id"])
+    _publish(a)
     token = app.get_webhook_token(a["id"])
     assert token and len(token) == 32
     # The token never rides list/detail payloads — presence only.
     detail = app.get_automation(a["id"])
     assert "webhook_token" not in detail
     assert detail["has_webhook"] is True
+    app.save_automation_graph(a["id"], _graph({"id": "m", "type": "manual-trigger", "config": {}}))
+    assert app.get_webhook_token(a["id"]) == token
+    _publish(a)
+    assert not app.get_webhook_token(a["id"])
 
 
 def test_webhook_trigger_starts_run_with_wrapped_request(fresh_db):
@@ -78,6 +89,7 @@ def test_webhook_trigger_starts_run_with_wrapped_request(fresh_db):
     app.init_jobs()
     a = app.create_automation("Hooked", graph=_graph(
         {"id": "wh", "type": "webhook-trigger", "config": {}}))
+    _publish(a)
     token = app.ensure_webhook_token(a["id"])
 
     run = app.handle_webhook_trigger(
@@ -109,6 +121,7 @@ def test_unknown_or_revoked_webhook_token_404s(fresh_db):
 
     a = app.create_automation("Hooked", graph=_graph(
         {"id": "wh", "type": "webhook-trigger", "config": {}}))
+    _publish(a)
     token = app.ensure_webhook_token(a["id"])
     assert app.revoke_webhook_token(a["id"]) is True
     with pytest.raises(LookupError):
@@ -153,16 +166,20 @@ def test_cron_trigger_node_syncs_scheduled_job(fresh_db):
     doc = _graph({"id": "cr", "type": "cron-trigger",
                   "config": {"expression": "*/5 * * * *", "device_id": "serial-1"}})
     app.save_automation_graph(a["id"], doc)
+    _publish(a)
 
     schedules = ScheduledJobService.list(owner_type="automation", owner_id=a["id"])
     assert len(schedules) == 1
     sch = schedules[0]
     assert sch["kind"] == "automation.trigger.cron"
     assert sch["cron"] == "*/5 * * * *"
+    clone = app.clone_automation(a["id"])
+    assert not ScheduledJobService.list(owner_type="automation", owner_id=clone["id"])
 
     # Removing the trigger node removes the schedule.
     doc_no_cron = _graph({"id": "m", "type": "manual-trigger", "config": {}})
     app.save_automation_graph(a["id"], doc_no_cron)
+    _publish(a)
     assert ScheduledJobService.list(owner_type="automation", owner_id=a["id"]) == []
 
 
@@ -171,11 +188,16 @@ def test_cron_job_handler_enqueues_run(fresh_db):
     app.init_jobs()
     a = app.create_automation("Nightly", graph=_graph(
         {"id": "cr", "type": "cron-trigger", "config": {"expression": "*/5 * * * *"}}))
+    _publish(a)
 
-    result = app._job_trigger_cron({"payload": {"automation_id": a["id"],
-                                                "device_id": "serial-1"}})
+    delivery = {"id": "cron-delivery", "payload": {"automation_id": a["id"],
+                                                   "device_id": "serial-1", "planned_at": 1700000000}}
+    result = app._job_trigger_cron(delivery)
+    assert result == app._job_trigger_cron(delivery)
+    assert len(app.list_automation_runs(automation_id=a["id"])) == 1
     run = app.get_automation_run(result["run_id"])
     assert run["trigger"]["type"] == "cron"
+    assert run["trigger"]["planned_at"] == 1700000000
     assert run["device_id"] == "serial-1"
     _drain()
     assert app.get_automation_run(run["id"])["status"] == "completed"
@@ -186,6 +208,7 @@ def test_cron_handler_prunes_orphaned_schedule(fresh_db):
     app.init_jobs()
     a = app.create_automation("Nightly", graph=_graph(
         {"id": "cr", "type": "cron-trigger", "config": {"expression": "*/5 * * * *"}}))
+    _publish(a)
     assert ScheduledJobService.list(owner_type="automation", owner_id=a["id"])
 
     app.delete_automation(a["id"])
@@ -194,6 +217,63 @@ def test_cron_handler_prunes_orphaned_schedule(fresh_db):
     # …and a straggler tick self-prunes instead of crashing.
     result = app._job_trigger_cron({"payload": {"automation_id": a["id"]}})
     assert result == {"skipped": "automation deleted"}
+
+
+def test_reviewed_calendar_controls_real_queue_and_replay(fresh_db):
+    from datetime import datetime, timedelta
+    from devicekit.db import session_scope
+    from devicekit.jobs.models import ScheduledJob
+    from devicekit.services.activation import review
+
+    app = _App()
+    app.init_jobs()
+    cfg = {"expression": "* * * * *", "timezone": "America/New_York",
+           "overlap": "skip", "max_lateness_minutes": 10}
+    a = app.create_automation("Calendar", graph=_graph({"id":"cr", "type":"cron-trigger", "config":cfg}))
+    plan = review(a["id"], None)
+    assert plan["cron"] is None and len(plan["schedule_preview"]["occurrences"]) == 5
+    _publish(a)
+    schedule = review(a["id"], None)["cron"]
+    assert schedule["timezone"] == cfg["timezone"]
+    assert ScheduledJobService.run_now(schedule["id"])["payload"]["calendar"]["overlap"] == "skip"
+    _drain()
+    first = app.list_automation_runs(automation_id=a["id"])[0]
+    assert first["status"] == "queued"
+    second_tick = ScheduledJobService.run_now(schedule["id"])
+    second = app._job_trigger_cron(second_tick)
+    assert app._job_trigger_cron(second_tick) == second
+    overlap = app.get_automation_run(second["run_id"])
+    assert overlap["status"] == "skipped" and overlap["trigger"]["outcome"]["code"] == "schedule_overlap"
+    _drain()
+    assert app.get_automation_run(first["id"])["status"] == "completed"
+    with session_scope() as s:
+        s.get(ScheduledJob, schedule["id"]).next_run_at = datetime.utcnow() - timedelta(hours=2)
+    late_tick = ScheduledJobService.fire(schedule["id"], require_due=True)
+    late = app.get_automation_run(app._job_trigger_cron(late_tick)["run_id"])
+    assert late["status"] == "skipped" and late["trigger"]["outcome"]["code"] == "schedule_late"
+    assert len(app.list_jobs(kind="automation.run_graph")) == 1
+
+
+def test_expired_while_waiting_for_worker_skips_before_any_node(fresh_db):
+    import time
+    from devicekit.db import session_scope
+    from devicekit.models import AutomationRun
+
+    app = _App()
+    app.init_jobs()
+    cfg = {"expression": "0 * * * *", "max_lateness_minutes": 1}
+    a = app.create_automation("Queued", graph=_graph({"id":"cr", "type":"cron-trigger", "config":cfg}))
+    _publish(a)
+    schedule = ScheduledJobService.list(owner_type="automation", owner_id=a["id"])[0]
+    job = ScheduledJobService.run_now(schedule["id"])
+    run_id = app._job_trigger_cron(job)["run_id"]
+    with session_scope() as s:
+        row = s.get(AutomationRun, run_id)
+        row.trigger = {**row.trigger, "planned_at": time.time() - 3600}
+    _drain()
+    run = app.get_automation_run(run_id)
+    assert run["status"] == "skipped" and not run["step_results"]
+    assert run["trigger"]["outcome"]["code"] == "schedule_late"
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +290,7 @@ def test_bus_event_starts_matching_automation(fresh_db):
     app = _App()
     app.init_jobs()
     a = app.create_automation("On offline", graph=_event_graph())
+    _publish(a)
 
     # The producer hook: notify_event → dispatch_event_triggers → automation.dispatch.
     app.notify_event("device.offline", data={"device_id": "serial-2", "name": "Moto"})
@@ -226,6 +307,31 @@ def test_bus_event_starts_matching_automation(fresh_db):
     assert run["device_id"] == "serial-2"
 
 
+def test_run_alert_only_triggers_its_own_workspace(fresh_db):
+    from devicekit.services import activation
+    from devicekit.notifications.service import NotificationService
+    app = _App()
+    app.init_jobs()
+    app.init_notifications()
+    observers = {}
+    for workspace in ("library", "office", None):
+        flow = app.create_automation("On failure", graph=_event_graph("automation.run.failed"), workspace_id=workspace)
+        key = flow["id"]
+        activation.publish(key, workspace, activation.review(key, workspace)["fingerprint"])
+        observers[workspace] = key
+    source = app.create_automation("Private task", steps=[{"type":"unavailable"}], workspace_id="library")
+    row = app.execute_automation(source["id"], None)
+    _drain()
+    assert app.get_automation_run(row["id"])["status"] == "failed"
+    assert NotificationService.count("workspace:library") == 1
+    assert NotificationService.count("default") == 0
+    _drain()
+    _drain()
+    assert len(app.list_automation_runs(automation_id=observers["library"])) == 1
+    assert not app.list_automation_runs(automation_id=observers["office"])
+    assert not app.list_automation_runs(automation_id=observers[None])
+
+
 def test_event_dispatch_noops_without_matching_automations(fresh_db):
     app = _App()
     app.init_jobs()
@@ -239,6 +345,7 @@ def test_event_trigger_cooldown_prevents_storms(fresh_db):
     app = _App()
     app.init_jobs()
     a = app.create_automation("On offline", graph=_event_graph(cooldown=3600))
+    _publish(a)
 
     first = app._job_dispatch_event({"payload": {"event_key": "device.offline",
                                                  "data": {}}})
@@ -253,10 +360,12 @@ def test_event_index_invalidates_on_graph_change(fresh_db):
     app = _App()
     app.init_jobs()
     a = app.create_automation("On offline", graph=_event_graph())
+    _publish(a)
     assert "device.offline" in app._event_trigger_index()
 
     app.save_automation_graph(a["id"], _graph(
         {"id": "m", "type": "manual-trigger", "config": {}}))
+    _publish(a)
     assert "device.offline" not in app._event_trigger_index()
 
 

@@ -122,6 +122,9 @@ class NotificationService:
         from devicekit.notifications.consumer import DELIVER_JOB_KIND
         from devicekit.jobs.service import JobService
 
+        if notif["recipient"].startswith("workspace:") or (notif["subject_type"] == "automation_run" and notif["recipient"] != "default"):
+            # Host-wide email and webhook settings have no destination bound to this workspace.
+            return
         muted = muted or set()
         channels = NotificationChannelService.enabled_channels()
         if not channels:

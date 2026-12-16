@@ -26,6 +26,27 @@ share/python-wheels/
 *.egg
 MANIFEST
 
+# Local host distributions and Android builds, including copies outside dist/.
+/output/
+/frontend/output/
+/backend/output/
+*.apk
+*.aab
+*.exe
+*.whl
+DeviceKit*.zip
+DeviceKit*.zip.sha256
+DeviceKitHost.sha256
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.env.local
+.env.*
+!.env.example
+
 # PyInstaller
 #  Usually these files are written by a python script from a template
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.

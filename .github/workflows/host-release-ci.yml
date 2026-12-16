@@ -1,0 +1,177 @@
+name: Windows host
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-and-restore:
+    # Closed PRs only need a new build when shipping the actual dev -> main merge.
+    if: >-
+      github.event.action != 'closed' ||
+      (github.event.pull_request.merged == true &&
+       github.event.pull_request.base.ref == 'main' &&
+       github.event.pull_request.head.ref == 'dev' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build the dashboard and test its event stream
+        working-directory: frontend
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test scripts/events.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+      - name: Name the preview after the host version and workflow run
+        id: version
+        run: |
+          $base = (python -c "import sys; sys.path.insert(0, 'scripts'); from build_host import version_from_source; print(version_from_source())").Trim()
+          if ($LASTEXITCODE -or $base -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid host version' }
+          $version = "$base-preview.$env:GITHUB_RUN_ID"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "PACKAGE=DeviceKit-Windows-$version" >> $env:GITHUB_ENV
+      - name: Use a canonical temp folder for Windows installation tests
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          # Windows can expose a short profile alias in TEMP. Template checks
+          # deliberately reject paths that resolve to a different directory.
+          root = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "dk"
+          root.mkdir(exist_ok=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              for name in ("TEMP", "TMP", "TMPDIR"):
+                  print(f"{name}={root}", file=env)
+      - name: Build and verify the offline Windows distribution
+        run: |
+          python scripts/devicekit_host.py templates check examples/template-packages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test_host_inventory.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test_host_pairing_protocol.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $runtime = (python -c "import sys;print(sys.base_prefix)").Trim()
+          python -m pip wheel -r backend/requirements.txt --wheel-dir build/host-wheels
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/build_host.py --output build/baseline --wheelhouse build/host-wheels --runtime $runtime --version 1.1.0-ci.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/build_host.py --zip --output "build/$env:PACKAGE" --wheelhouse build/host-wheels --runtime $runtime --version $env:VERSION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $expected = ((Get-Content "build/$env:PACKAGE.zip.sha256" -Raw).Trim() -split '\s+')[0]
+          if ((Get-FileHash "build/$env:PACKAGE.zip").Hash -ne $expected) { throw 'Distribution checksum mismatch' }
+          python scripts/build_host.py --zip --output build/repeat --wheelhouse build/host-wheels --runtime $runtime --version $env:VERSION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash build/repeat.zip).Hash -ne $expected) { throw 'Two builds from the same inputs produced different Windows downloads' }
+          Expand-Archive -LiteralPath "build/$env:PACKAGE.zip" -DestinationPath build/downloaded
+          python scripts/test_host_download.py "build/$env:PACKAGE.zip" build/downloaded --windows-only
+      - name: Open the installed worker receipt in Chrome on a fresh Windows profile
+        run: python scripts/test_windows_first_open.py --release build/downloaded
+      - name: Run a versioned template through update, rollback and the shipped HTTPS client
+        run: |
+          $trial = Join-Path ([IO.Path]::GetTempPath()) ("devicekit-host-release-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $trial | Out-Null
+          $installation = Join-Path $trial 'clean'
+          try {
+            python scripts/test_host_release.py --first build/baseline --next build/downloaded --home $installation --keep-running
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            python scripts/test_host_remote.py --home $installation
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            python scripts/build_client_kit.py --release build/downloaded --public-kit "$installation/data/template-gateway/DeviceKit-client.zip" --output "$trial/DeviceKit-client-Windows.zip"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            python scripts/test_host_download.py "build/$env:PACKAGE.zip" build/downloaded --client "$trial/DeviceKit-client-Windows.zip" --public-kit "$installation/data/template-gateway/DeviceKit-client.zip"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            python scripts/test_host_template_source.py --home $installation
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path "$installation/devicekit_host.py") { python "$installation/devicekit_host.py" stop --home $installation }
+          }
+      - name: Check a dated edition and refused channel drafts through the client kit
+        run: python scripts/test_host_tunotica.py --release build/downloaded --windows-client
+      - name: Save only the verified Windows ZIP and its checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-host
+          path: |
+            build/DeviceKit-Windows-${{ steps.version.outputs.version }}.zip
+            build/DeviceKit-Windows-${{ steps.version.outputs.version }}.zip.sha256
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
+
+  verify-download:
+    needs: package-and-restore
+    # On a merge the publish job performs this same check before creating the tag.
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-host
+      - name: Verify the downloadable files on Linux
+        env:
+          VERSION: ${{ needs.package-and-restore.outputs.version }}
+        run: |
+          zip="DeviceKit-Windows-$VERSION.zip"
+          test -f "$zip"
+          sha256sum --check --strict "$zip.sha256"
+
+  publish:
+    needs: package-and-restore
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref == 'dev' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-host
+      - name: Publish the tested build as a Windows prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.package-and-restore.outputs.version }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$MERGE_SHA"
+          zip="DeviceKit-Windows-$VERSION.zip"
+          tag="windows-v$VERSION"
+          sha256sum --check --strict "$zip.sha256"
+          gh release create "$tag" "$zip" "$zip.sha256" \
+            --target "$MERGE_SHA" --prerelease --latest=false \
+            --title "DeviceKit for Windows $VERSION" \
+            --notes "Download **$zip** under Assets. Extract the entire archive and double-click **DeviceKit.exe**. First setup can take a few minutes. No phone is needed for the worker check.
+
+          This preview is unsigned. It includes ADB and UIAutomator2 with its internal helper. DeviceKit Agent and sample Reader APKs are separate.
+
+          [Setup and upgrades](https://github.com/$GH_REPO/blob/$tag/docs/windows-host.md)"

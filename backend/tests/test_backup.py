@@ -98,6 +98,45 @@ def test_unlistable_tar_is_level_none(tmp_path):
     assert ladder["level"] == "none"
 
 
+def test_drill_and_verify_require_evidence_for_both_files(sqlite_url, tmp_path):
+    out = backup_service.create_backup(sqlite_url, str(tmp_path / "backups"))
+    with open(out["manifest_path"], "w", encoding="utf-8") as manifest:
+        json.dump({"artifacts": []}, manifest)
+    assert backup_verify.verify_backup(out["path"], out["manifest_path"])["level"] == VERIFY_LISTED
+    result = backup_drill.run_drill(out["path"], scratch_root=tmp_path, manifest_path=out["manifest_path"])
+    assert result["status"] == DRILL_FAILED
+
+
+def test_upgrade_rehearsal_preserves_host_and_restores_old_revision(sqlite_url, tmp_path):
+    from alembic import command
+    from alembic.script import ScriptDirectory
+    from devicekit import db
+    from devicekit.backup.upgrade import rehearse
+    from devicekit.migrate import _alembic_config
+    from devicekit.models.automation import Automation
+    with db.session_scope() as session:
+        session.add(Automation(id="flow", name="Example", created_at=1, updated_at=1))
+    config = _alembic_config()
+    head = ScriptDirectory.from_config(config).get_current_head()
+    command.downgrade(config, "a6b7c8d90010")
+    with db.get_engine().begin() as con:
+        # Reproduce the legacy column inventory seen on a previously stamped host.
+        con.exec_driver_sql("DROP INDEX ix_saved_queries_workspace_id")
+        con.exec_driver_sql("ALTER TABLE saved_queries DROP COLUMN workspace_id")
+        con.exec_driver_sql("DROP INDEX ix_agent_devices_workspace_id")
+        for name in ("totp_secret", "totp_enabled", "backup_codes"):
+            con.exec_driver_sql(f"ALTER TABLE users DROP COLUMN {name}")
+    source = db.get_engine().url.database
+    result = rehearse(source, tmp_path / "backups")
+    assert result["status"] == DRILL_PASSED, result
+    assert result["source_revision"] == "a6b7c8d90010"
+    assert result["detail"]["migration"]["target_revision"] == head
+    assert result["detail"]["migration"]["preserved_rows"]["automations"] == 1
+    with db.get_engine().connect() as con:
+        assert con.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "a6b7c8d90010"
+        assert con.exec_driver_sql("SELECT name FROM automations").scalar_one() == "Example"
+
+
 # ----------------------------------------------------------------------- restore drill
 def test_drill_passes_on_a_good_backup(sqlite_url, tmp_path):
     out = backup_service.create_backup(sqlite_url, str(tmp_path / "backups"))

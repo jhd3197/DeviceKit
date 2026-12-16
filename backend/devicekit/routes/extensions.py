@@ -172,10 +172,22 @@ def make_blueprint(client, limiter):
             logger.error(f"Extension update failed: {e}")
             return jsonify({'error': str(e)}), 500
 
+    @bp.post('/extensions/<slug>/builds/<action>')
+    @require_scope('extensions:admin')
+    def driver_build(slug, action):
+        data = request.get_json(silent=True) or {}
+        try:
+            return jsonify(client.select_driver_build(slug, action, data.get("installed"), data.get("build")))
+        except (ValueError, OSError) as exc:
+            return jsonify(error=str(exc)), 409
+
     @bp.route('/extensions/<slug>/enable', methods=['POST'])
     @require_scope('extensions:admin')
     def extensions_enable(slug):
-        result = client.enable_extension(slug)
+        try:
+            result = client.enable_extension(slug)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 409
         if result is None:
             return jsonify({'error': 'Extension not found'}), 404
         return jsonify(result)
